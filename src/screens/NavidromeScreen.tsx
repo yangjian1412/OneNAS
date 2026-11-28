@@ -31,6 +31,7 @@ import NavidromeServerSettings from '@/components/navidrome/NavidromeServerSetti
 import NavidromeMiniPlayer from '@/components/navidrome/NavidromeMiniPlayer'
 import NavidromeFullPlayer from '@/components/navidrome/NavidromeFullPlayer'
 import NavidromeSongActionSheet, { type SongActionTarget } from '@/components/navidrome/NavidromeSongActionSheet'
+import NavidromeSongInfoSheet from '@/components/navidrome/NavidromeSongInfoSheet'
 import NavidromeAlbumActionSheet from '@/components/navidrome/NavidromeAlbumActionSheet'
 import NavidromePlaylistPickerModal from '@/components/navidrome/NavidromePlaylistPickerModal'
 import { MoreButton, Checkbox } from '@/components/navidrome/navidromeRowIcons'
@@ -102,6 +103,7 @@ export default function NavidromeScreen({ service, onRequestClose }: Props) {
 
   // Song-level action sheet target
   const [songSheetTarget, setSongSheetTarget] = useState<SongActionTarget | null>(null)
+  const [songInfoTarget, setSongInfoTarget] = useState<NavidromeSong | null>(null)
 
   // Album/Playlist/Artist-level action sheet
   type SheetMode = { kind: 'album' | 'playlist' | 'artist'; title: string; subTitle?: string; starred?: boolean; songs: NavidromeSong[]; starId?: string; starKind?: 'album' | 'artist'; playlistId?: string } | null
@@ -255,6 +257,7 @@ export default function NavidromeScreen({ service, onRequestClose }: Props) {
   const lyriRef = useRef(lyricsSettingsOpen)
   const servRef = useRef(serverSettingsOpen)
   const songRef = useRef(songSheetTarget !== null)
+  const songInfoRef = useRef(songInfoTarget !== null)
   const albumSheetRef = useRef(albumSheet !== null)
   const pickerRef = useRef(pickerOpen)
   const fullRef = useRef(fullPlayerVisible)
@@ -264,6 +267,7 @@ export default function NavidromeScreen({ service, onRequestClose }: Props) {
   lyriRef.current = lyricsSettingsOpen
   servRef.current = serverSettingsOpen
   songRef.current = songSheetTarget !== null
+  songInfoRef.current = songInfoTarget !== null
   albumSheetRef.current = albumSheet !== null
   pickerRef.current = pickerOpen
   fullRef.current = fullPlayerVisible
@@ -275,6 +279,7 @@ export default function NavidromeScreen({ service, onRequestClose }: Props) {
     if (commRef.current) { setCommonSettingsOpen(false); return true }
     if (lyriRef.current) { setLyricsSettingsOpen(false); return true }
     if (servRef.current) { setServerSettingsOpen(false); return true }
+    if (songInfoRef.current) { setSongInfoTarget(null); return true }
     if (songRef.current) { setSongSheetTarget(null); return true }
     if (albumSheetRef.current) { setAlbumSheet(null); return true }
     if (pickerRef.current) { setPickerOpen(false); return true }
@@ -848,6 +853,13 @@ export default function NavidromeScreen({ service, onRequestClose }: Props) {
         onNavigateArtist={handleNavigateArtist}
         onRefreshPlaylist={refreshPlaylistDetail}
         playlistId={view === 'playlistDetail' ? playlistDetail?.id : undefined}
+        onShowInfo={(s) => setSongInfoTarget(s)}
+      />
+
+      <NavidromeSongInfoSheet
+        visible={songInfoTarget !== null}
+        song={songInfoTarget}
+        onClose={() => setSongInfoTarget(null)}
       />
 
       {/* Album / Playlist / Artist level action sheet */}

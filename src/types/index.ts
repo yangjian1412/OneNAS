@@ -457,9 +457,18 @@ export interface NavidromeSong {
   coverArt?: string
   starred?: string
   playCount?: number
-  lastPlayed?: string
   created?: string
   type?: string
+  // 以下字段 Subsonic/OpenSubsonic 一直在返回，只是此前没声明（callSubsonicList 原样
+  // 透传，运行期数据本来就在）。注意 Navidrome 对其中部分字段的 JSON tag 没有
+  // omitempty，会以 0 / '' / [] 出现而不是省略，判断"有无值"必须连 0 和空一起判。
+  // 顺带删除 lastPlayed：它不是真实字段（真名是 played），全项目也没有引用。
+  genre?: string
+  genres?: { name?: string }[]
+  discNumber?: number
+  samplingRate?: number
+  bitDepth?: number
+  channelCount?: number
 }
 
 export interface NavidromePlaylist {

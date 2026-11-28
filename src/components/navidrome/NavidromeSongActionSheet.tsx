@@ -24,10 +24,11 @@ interface Props {
   onNavigateArtist?: (artistId: string) => void
   onRefreshPlaylist?: () => Promise<void> | void
   playlistId?: string
+  onShowInfo?: (song: NavidromeSong) => void
 }
 
 export default function NavidromeSongActionSheet({
-  visible, target, server, onClose, onAddToPlaylist, onNavigateAlbum, onNavigateArtist, onRefreshPlaylist, playlistId,
+  visible, target, server, onClose, onAddToPlaylist, onNavigateAlbum, onNavigateArtist, onRefreshPlaylist, playlistId, onShowInfo,
 }: Props) {
   const t = useTheme()
   const insets = useSafeAreaInsets()
@@ -116,6 +117,12 @@ export default function NavidromeSongActionSheet({
             onPress={toggleStar}
             t={t}
             iconColor={song.starred ? t.warning : t.textMuted}
+          />
+          <Row
+            icon="info"
+            label="歌曲信息"
+            onPress={() => { onClose(); onShowInfo?.(song) }}
+            t={t}
           />
           {showRemovePlaylist ? (
             <Row icon="x" label="从歌单移除" destructive onPress={removeFromPlaylist} t={t} />

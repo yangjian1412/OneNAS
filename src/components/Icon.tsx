@@ -102,6 +102,7 @@ import BookmarkOutlineSvg from '@/icos/mdi--bookmark-outline.svg'
 import SleepSvg from '@/icos/mdi--sleep.svg'
 import SleepOffSvg from '@/icos/mdi--sleep-off.svg'
 import ConnectedTvSvg from '@/icos/material-symbols--connected-tv-outline.svg'
+import InfoSvg from '@/icos/mdi--information-outline.svg'
 
 type SvgComponent = React.ComponentType<{ width?: number; height?: number; fill?: string; color?: string; size?: number; style?: any }>
 
@@ -205,6 +206,7 @@ const SVG_COMPONENTS = {
   sleep: SleepSvg,
   sleepOff: SleepOffSvg,
   connectedTv: ConnectedTvSvg,
+  info: InfoSvg,
   play: PlaySvg,
 } as const
 
@@ -225,7 +227,7 @@ const MONO_ICONS: ReadonlySet<IconName> = new Set<IconName>([
   'music', 'person', 'trendingUp', 'plus', 'grid', 'star', 'images',
   'queueMusic', 'schedule', 'skipPrev', 'skipNext',
   'shuffle', 'repeat', 'repeatOne', 'sortAscending', 'favorite', 'favoriteBorder', 'expandMore', 'speed', 'play', 'pause',
-  'bookmarkAdd', 'bookmark', 'sleep', 'sleepOff', 'connectedTv',
+  'bookmarkAdd', 'bookmark', 'sleep', 'sleepOff', 'connectedTv', 'info',
 ])
 
 interface Props {
