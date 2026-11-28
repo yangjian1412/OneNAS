@@ -63,7 +63,11 @@ export default function JellyfinScreen({ service, onRequestClose }: Props) {
 
   const [view, setView] = useState<ViewType>('home')
   const [currentLibraryName, setCurrentLibraryName] = useState('')
+  // currentItems 只归「库内列表 / 搜索结果」这一层所有。集列表必须单独一个 state：
+  // 两者曾共用 currentItems，导致打开某季后集列表覆盖了剧集列表，从详情返回时
+  // view 已切回 items 但数据还是那季的集，中间少一层、直接显示集列表。
   const [currentItems, setCurrentItems] = useState<JellyfinItem[]>([])
+  const [currentEpisodes, setCurrentEpisodes] = useState<JellyfinItem[]>([])
   const [currentSeasons, setCurrentSeasons] = useState<JellyfinSeason[]>([])
   const [detailItem, setDetailItem] = useState<JellyfinItem | null>(null)
   const [detailSeriesId, setDetailSeriesId] = useState<string | null>(null)
@@ -178,7 +182,7 @@ export default function JellyfinScreen({ service, onRequestClose }: Props) {
   const goBack = useCallback(() => {
     const v = viewRef.current
     if (v === 'detail') { setView(prevViewRef.current); setDetailItem(null); setDetailSeriesId(null) }
-    else if (v === 'episodes') { setView('detail'); setCurrentSeasons([]) }
+    else if (v === 'episodes') { setView('detail'); setCurrentEpisodes([]); setCurrentSeasons([]) }
     else if (v === 'items' || v === 'searchResults') { setView('home'); setCurrentItems([]); setSearchQuery('') }
     else if (v === 'liveTv') { setView('home'); setLiveTvChannels([]) }
   }, [])
@@ -441,7 +445,7 @@ export default function JellyfinScreen({ service, onRequestClose }: Props) {
     const cacheKey = `episodes:${cacheNs}:${detailSeriesId}:${seasonId}`
     const cached = await getCached<JellyfinItem[]>(cacheKey)
     if (cached) {
-      setCurrentItems(cached)
+      setCurrentEpisodes(cached)
       setCurrentSeasons([{ Id: seasonId, Name: `第 ${seasonNumber} 季`, SeasonNumber: seasonNumber, SeriesId: detailSeriesId } as JellyfinSeason])
       setView('episodes')
       setLoading(false)
@@ -449,7 +453,7 @@ export default function JellyfinScreen({ service, onRequestClose }: Props) {
 
     const result = await jellyfinGetEpisodes(server, detailSeriesId, seasonId)
     if (result.ok) {
-      setCurrentItems(result.episodes ?? [])
+      setCurrentEpisodes(result.episodes ?? [])
       await setCached(cacheKey, result.episodes ?? [], 300000)
       setCurrentSeasons([{ Id: seasonId, Name: `第 ${seasonNumber} 季`, SeasonNumber: seasonNumber, SeriesId: detailSeriesId } as JellyfinSeason])
       setView('episodes')
@@ -661,7 +665,7 @@ export default function JellyfinScreen({ service, onRequestClose }: Props) {
           {loading ? (
             <ActivityIndicator size="small" color={t.primary} style={{ marginTop: 20 }} />
           ) : (
-            <JellyfinEpisodeList server={server!} episodes={currentItems} onEpisodePress={handleItemPress} />
+            <JellyfinEpisodeList server={server!} episodes={currentEpisodes} onEpisodePress={handleItemPress} />
           )}
         </View>
       )}
