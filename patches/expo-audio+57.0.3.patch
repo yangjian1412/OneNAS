@@ -1,0 +1,532 @@
+diff --git a/node_modules/expo-audio/.gitignore b/node_modules/expo-audio/.gitignore
+new file mode 100644
+index 0000000..b6a6795
+--- /dev/null
++++ b/node_modules/expo-audio/.gitignore
+@@ -0,0 +1,4 @@
++android/build
++node_modules
++.gradle
++.kotlin
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+index 992239b..ef57a73 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+@@ -525,6 +525,20 @@ class AudioModule : Module() {
+         }
+       }
+ 
++      // 通知栏/锁屏媒体控件上的「播放模式」按钮要显示当前模式的图标，状态由 JS 这边推过来
++      Function("updatePlayMode") { ref: AudioPlayer, mode: String ->
++        runOnMain {
++          ref.updatePlayMode(mode)
++        }
++      }
++
++      // 同上，「词」按钮的亮/灰状态来自 lyricInjectSystem
++      Function("updateLyricsToggle") { ref: AudioPlayer, enabled: Boolean ->
++        runOnMain {
++          ref.updateLyricsToggle(enabled)
++        }
++      }
++
+       Function("setAudioSamplingEnabled") { player: AudioPlayer, enabled: Boolean ->
+         runOnMain {
+           player.setSamplingEnabled(enabled)
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+index c76a9fd..c61ee76 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+@@ -144,6 +144,22 @@ class AudioPlayer(
+     }
+   }
+ 
++  fun updatePlayMode(mode: String) {
++    if (isActiveForLockScreen) {
++      serviceConnection.playbackServiceBinder?.service?.updatePlayMode(mode)
++    }
++  }
++
++  fun updateLyricsToggle(enabled: Boolean) {
++    if (isActiveForLockScreen) {
++      serviceConnection.playbackServiceBinder?.service?.updateLyricsToggle(enabled)
++    }
++  }
++
++  internal fun notifyMediaCommand(command: String) {
++    emit("mediaControl", command)
++  }
++
+   override fun onPlaybackStateUpdated(playbackState: Int, justFinished: Boolean) {
+     val updateMap = mutableMapOf<String, Any?>(
+       "playbackState" to playbackStateToString(playbackState)
+@@ -181,7 +197,7 @@ class AudioPlayer(
+   }
+ 
+   override fun setPlaybackRate(rate: Float) {
+-    val playbackRate = rate.coerceIn(0.1f, 2.0f)
++    val playbackRate = rate.coerceIn(0.1f, 64.0f)
+     val pitch = if (preservesPitch) 1f else playbackRate
+     ref.playbackParameters = PlaybackParameters(playbackRate, pitch)
+   }
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
+index 196a5d5..bed0cfd 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
+@@ -2,6 +2,7 @@ package expo.modules.audio.service
+ 
+ import android.app.Notification
+ import android.app.NotificationChannel
++import android.util.Log
+ import android.app.NotificationManager
+ import android.app.PendingIntent
+ import android.content.Context
+@@ -62,6 +63,8 @@ class AudioControlsService : MediaSessionService() {
+ 
+   var playsInSilentMode: Boolean = true
+   var playbackListener: Player.Listener? = null
++  var currentPlayMode: String = "list"
++  var lyricsToggle: Boolean = false
+ 
+   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+     ensureForegroundNotification()
+@@ -90,6 +93,10 @@ class AudioControlsService : MediaSessionService() {
+ 
+         ACTION_SEEK_FORWARD -> currentPlayerRef.seekTo(currentPlayerRef.currentPosition + SEEK_INTERVAL_MS)
+         ACTION_SEEK_BACKWARD -> currentPlayerRef.seekTo(currentPlayerRef.currentPosition - SEEK_INTERVAL_MS)
++        ACTION_PREVIOUS -> currentPlayer?.notifyMediaCommand("previous")
++        ACTION_NEXT -> currentPlayer?.notifyMediaCommand("next")
++        ACTION_CYCLE_PLAY_MODE -> currentPlayer?.notifyMediaCommand("cyclePlayMode")
++        ACTION_TOGGLE_LYRICS -> currentPlayer?.notifyMediaCommand("toggleLyrics")
+       }
+     }
+ 
+@@ -171,10 +178,77 @@ class AudioControlsService : MediaSessionService() {
+     )
+   }
+ 
++  // 图标优先用 App 自己的 drawable（和 App 内播放按钮同形）。这些 drawable 属于 App 模块的 res，
++  // expo-audio 编译期引用不到，只能运行时按名字查；查不到就退回 media3 内置图标。
++  private fun iconOr(drawableName: String, fallbackRes: Int): Int {
++    val id = resources.getIdentifier(drawableName, "drawable", packageName)
++    return if (id != 0) id else fallbackRes
++  }
++
++  // Android 13+ 的系统媒体控件对自定义动作只认 iconUri，资源图标要拼成资源 URI 给它
++  private fun resIconUri(drawableName: String): android.net.Uri =
++    android.net.Uri.Builder()
++      .scheme(android.content.ContentResolver.SCHEME_ANDROID_RESOURCE)
++      .authority(packageName)
++      .appendPath("drawable")
++      .appendPath(drawableName)
++      .build()
++
++  private fun getPlayModeIcon(): Int {
++    return when (currentPlayMode) {
++      "list" -> androidx.media3.session.R.drawable.media3_icon_repeat_off
++      "list-repeat" -> androidx.media3.session.R.drawable.media3_icon_repeat_all
++      "single-repeat" -> androidx.media3.session.R.drawable.media3_icon_repeat_one
++      "shuffle" -> androidx.media3.session.R.drawable.media3_icon_shuffle_on
++      else -> androidx.media3.session.R.drawable.media3_icon_repeat_off
++    }
++  }
++
++  // 「词」：开 = 实心，关 = 半透明。SystemUI 给动作图标着色用的是 SRC_IN，只换颜色、保留 alpha，
++  // 所以这个「亮 / 灰」的差别能显示出来。
++  private fun getLyricsIcon(): Int = iconOr(
++    if (lyricsToggle) "ic_onenas_lyrics_on" else "ic_onenas_lyrics_off",
++    androidx.media3.session.R.drawable.media3_icon_closed_captions
++  )
++
++  // 按钮的可读名字：既是无障碍标签，也决定长按/溢出菜单里显示的文字
++  private fun playModeLabel(): String = when (currentPlayMode) {
++    "list" -> "顺序播放"
++    "list-repeat" -> "列表循环"
++    "single-repeat" -> "单曲循环"
++    "shuffle" -> "随机播放"
++    else -> "播放模式"
++  }
++
++  private fun lyricsLabel(): String = if (lyricsToggle) "系统播放器歌词：开" else "系统播放器歌词：关"
++
++  private fun playModeIconItem(): Int = when (currentPlayMode) {
++    "list" -> CommandButton.ICON_REPEAT_OFF
++    "list-repeat" -> CommandButton.ICON_REPEAT_ALL
++    "single-repeat" -> CommandButton.ICON_REPEAT_ONE
++    "shuffle" -> CommandButton.ICON_SHUFFLE_ON
++    else -> CommandButton.ICON_REPEAT_OFF
++  }
++
++  fun updatePlayMode(mode: String) {
++    currentPlayMode = mode
++    // 模式图标在系统媒体控件里还有一份，两边一起刷新
++    currentPlayer?.let { updateSessionCustomLayout(it.ref.isPlaying) }
++    postOrStartForegroundNotification(startInForeground = false)
++  }
++
++  fun updateLyricsToggle(enabled: Boolean) {
++    lyricsToggle = enabled
++    currentPlayer?.let { updateSessionCustomLayout(it.ref.isPlaying) }
++    postOrStartForegroundNotification(startInForeground = false)
++  }
++
+   private fun buildNotification(): Notification? {
+     val session = mediaSession ?: return null
++    android.util.Log.d("AudioControlsService", "buildNotification called, currentPlayMode=$currentPlayMode lyricsToggle=$lyricsToggle")
+ 
+     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
++      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+       .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
+       // If the title is null or empty string android sets the notification to "<AppName> is running..." we want to keep the notification empty so we \u200E to keep the text empty.
+       .setContentTitle(currentMetadata?.title ?: "\u200E")
+@@ -188,69 +262,87 @@ class AudioControlsService : MediaSessionService() {
+     val style = MediaStyleNotificationHelper.MediaStyle(session)
+ 
+     // Older Android system UI expects explicit notification actions for transport controls.
+-    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+-      val compactViewIndices = mutableListOf<Int>()
+-      var currentIndex = 0
+-
+-      if (currentOptions?.showSeekBackward == true) {
+-        builder.addAction(
+-          NotificationCompat.Action(
+-            androidx.media3.session.R.drawable.media3_icon_skip_back,
+-            "Seek Backward",
+-            buildActionPendingIntent(ACTION_SEEK_BACKWARD)
+-          )
+-        )
+-        compactViewIndices.add(currentIndex)
+-        currentIndex++
+-      }
++    // Keep adding them on all API levels: Android 13+ system panels derive buttons from the
++    // session, but some ROMs (e.g. HyperOS) still render prev/next from the notification actions.
++    val compactViewIndices = mutableListOf<Int>()
++    var currentIndex = 0
++
++    // 0: Previous (compact)
++    compactViewIndices.add(currentIndex)
++    builder.addAction(
++      NotificationCompat.Action(
++        iconOr("ic_onenas_prev", androidx.media3.session.R.drawable.media3_icon_previous),
++        "Previous",
++        buildActionPendingIntent(ACTION_PREVIOUS)
++      )
++    )
++    currentIndex++
++
++    // 1: Play/Pause (compact)
++    compactViewIndices.add(currentIndex)
++    builder.addAction(
++      NotificationCompat.Action(
++        if (session.player.isPlaying) {
++          androidx.media3.session.R.drawable.media3_icon_pause
++        } else {
++          androidx.media3.session.R.drawable.media3_icon_play
++        },
++        if (session.player.isPlaying) "Pause" else "Play",
++        buildActionPendingIntent(if (session.player.isPlaying) ACTION_PAUSE else ACTION_PLAY)
++      )
++    )
++    currentIndex++
++
++    // 2: Next (compact)
++    compactViewIndices.add(currentIndex)
++    builder.addAction(
++      NotificationCompat.Action(
++        iconOr("ic_onenas_next", androidx.media3.session.R.drawable.media3_icon_next),
++        "Next",
++        buildActionPendingIntent(ACTION_NEXT)
++      )
++    )
+ 
+-      builder.addAction(
+-        NotificationCompat.Action(
+-          if (session.player.isPlaying) {
+-            androidx.media3.session.R.drawable.media3_icon_pause
+-          } else {
+-            androidx.media3.session.R.drawable.media3_icon_play
+-          },
+-          if (session.player.isPlaying) "Pause" else "Play",
+-          buildActionPendingIntent(if (session.player.isPlaying) ACTION_PAUSE else ACTION_PLAY)
+-        )
++    // 3、4：播放模式与「词」开关。故意不放进 compactViewIndices——折叠态一行放不下 5 个按钮，
++    // 加进去只会把上一曲/下一曲挤掉。它们在展开后的通知里出现；Android 13+ 的系统媒体控件另外
++    // 走 updateSessionCustomLayout 里的 media button preferences。
++    builder.addAction(
++      NotificationCompat.Action(
++        getPlayModeIcon(),
++        playModeLabel(),
++        buildActionPendingIntent(ACTION_CYCLE_PLAY_MODE)
+       )
+-      compactViewIndices.add(currentIndex)
+-      currentIndex++
+-
+-      if (currentOptions?.showSeekForward == true) {
+-        builder.addAction(
+-          NotificationCompat.Action(
+-            androidx.media3.session.R.drawable.media3_icon_skip_forward,
+-            "Seek Forward",
+-            buildActionPendingIntent(ACTION_SEEK_FORWARD)
+-          )
+-        )
+-        compactViewIndices.add(currentIndex)
+-      }
++    )
++    builder.addAction(
++      NotificationCompat.Action(
++        getLyricsIcon(),
++        lyricsLabel(),
++        buildActionPendingIntent(ACTION_TOGGLE_LYRICS)
++      )
++    )
+ 
+-      style.setShowActionsInCompactView(*compactViewIndices.toIntArray())
+-    }
++    style.setShowActionsInCompactView(*compactViewIndices.toIntArray())
+ 
+     builder.setStyle(style)
+-    return builder.build()
++    val n = builder.build()
++    android.util.Log.d("AudioControlsService", "buildNotification actions=${n.actions.size} title=${n.extras?.getString(Notification.EXTRA_TITLE)}")
++    return n
+   }
+ 
+   private fun updateSessionCustomLayout(isPlaying: Boolean) {
+     val session = mediaSession ?: return
+     val mediaButtons = mutableListOf<CommandButton>()
+ 
+-    // Add seek backward button if enabled
+-    if (currentOptions?.showSeekBackward == true) {
+-      mediaButtons.add(
+-        CommandButton.Builder(CommandButton.ICON_SKIP_BACK_10)
+-          .setDisplayName("Seek Backward")
+-          .setEnabled(true)
+-          .setSessionCommand(SessionCommand(ACTION_SEEK_BACKWARD, Bundle.EMPTY))
+-          .setSlots(CommandButton.SLOT_BACK)
+-          .build()
+-      )
+-    }
++    // Add previous-track button
++    mediaButtons.add(
++      CommandButton.Builder(CommandButton.ICON_SKIP_BACK)
++        .setDisplayName("Previous")
++        .setEnabled(true)
++        .setIconResId(iconOr("ic_onenas_prev", androidx.media3.session.R.drawable.media3_icon_previous))
++        .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
++        .setSlots(CommandButton.SLOT_BACK)
++        .build()
++    )
+ 
+     // Add play/pause button (always present)
+     mediaButtons.add(
+@@ -262,20 +354,51 @@ class AudioControlsService : MediaSessionService() {
+         .build()
+     )
+ 
+-    // Add seek forward button if enabled
+-    if (currentOptions?.showSeekForward == true) {
+-      mediaButtons.add(
+-        CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_10)
+-          .setDisplayName("Seek Forward")
+-          .setEnabled(true)
+-          .setSessionCommand(SessionCommand(ACTION_SEEK_FORWARD, Bundle.EMPTY))
+-          .setSlots(CommandButton.SLOT_FORWARD)
+-          .build()
+-      )
+-    }
++    // Add next-track button
++    mediaButtons.add(
++      CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD)
++        .setDisplayName("Next")
++        .setEnabled(true)
++        .setIconResId(iconOr("ic_onenas_next", androidx.media3.session.R.drawable.media3_icon_next))
++        .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
++        .setSlots(CommandButton.SLOT_FORWARD)
++        .build()
++    )
+ 
+-    session.setCustomLayout(mediaButtons)
+-    session.setMediaButtonPreferences(mediaButtons)
++    // 播放模式与「词」开关两个自定义动作。它们不是 Player 命令，只能以 SessionCommand 的形式声明，
++    // 点击由 AudioMediaSessionCallback.onCustomCommand 送回 JS。
++    val extraButtons = listOf(
++      CommandButton.Builder(playModeIconItem())
++        .setDisplayName(playModeLabel())
++        .setEnabled(true)
++        .setSessionCommand(SessionCommand(ACTION_CYCLE_PLAY_MODE, Bundle.EMPTY))
++        .setSlots(CommandButton.SLOT_FORWARD_SECONDARY)
++        .build(),
++      CommandButton.Builder(CommandButton.ICON_UNDEFINED)
++        .setDisplayName(lyricsLabel())
++        .setEnabled(true)
++        .setSessionCommand(SessionCommand(ACTION_TOGGLE_LYRICS, Bundle.EMPTY))
++        // 汉字图标没有对应的内置 ICON_ 常量，只能给出我们自己的资源；解析不到时系统退回默认的「更多」图标
++        .setCustomIconResId(
++          resources.getIdentifier(
++            if (lyricsToggle) "ic_onenas_lyrics_on" else "ic_onenas_lyrics_off",
++            "drawable",
++            packageName
++          )
++        )
++        .setIconUri(resIconUri(if (lyricsToggle) "ic_onenas_lyrics_on" else "ic_onenas_lyrics_off"))
++        .setSlots(CommandButton.SLOT_OVERFLOW)
++        .build()
++    )
++
++    session.setCustomLayout(mediaButtons + extraButtons)
++    try {
++      // Android 13+ 的系统媒体控件按这份列表画附加按钮；标准三个（上一曲/播放/下一曲）由系统自己画，
++      // 这里不能重复声明，所以只传两个自定义动作。个别 ROM 会拒绝自定义命令，不能让它拖垮播放。
++      session.setMediaButtonPreferences(extraButtons)
++    } catch (e: Exception) {
++      appContext?.jsLogger?.error(getPlaybackServiceErrorMessage("setMediaButtonPreferences rejected the custom actions"), e)
++    }
+   }
+ 
+   private fun postOrStartForegroundNotification(startInForeground: Boolean) {
+@@ -367,11 +490,13 @@ class AudioControlsService : MediaSessionService() {
+ 
+       appContext?.mainQueue?.launch {
+         val context = appContext?.reactContext ?: return@launch
+-        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)).apply {
++        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)) { command ->
++          player.notifyMediaCommand(command)
++        }.apply {
+           updateMetadata(metadata)
+         }
+         val session = MediaSession.Builder(context, sessionPlayer)
+-          .setCallback(AudioMediaSessionCallback())
++          .setCallback(AudioMediaSessionCallback(player))
+           .build()
+ 
+         // Replace the basic media session with a session connected to our playback service.
+@@ -448,11 +573,13 @@ class AudioControlsService : MediaSessionService() {
+       sessionMetadataPlayer = null
+       appContext?.mainQueue?.launch {
+         val context = appContext?.reactContext ?: return@launch
+-        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)).apply {
++        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)) { command ->
++          player.notifyMediaCommand(command)
++        }.apply {
+           updateMetadata(metadata)
+         }
+         val session = MediaSession.Builder(context, sessionPlayer)
+-          .setCallback(AudioMediaSessionCallback())
++          .setCallback(AudioMediaSessionCallback(player))
+           .build()
+ 
+         player.mediaSession.release()
+@@ -559,6 +686,11 @@ class AudioControlsService : MediaSessionService() {
+     const val ACTION_SEEK_FORWARD = "expo.modules.audio.action.SEEK_FORWARD"
+     const val ACTION_SEEK_BACKWARD = "expo.modules.audio.action.SEEK_BACKWARD"
+ 
++    const val ACTION_PREVIOUS = "expo.modules.audio.action.PREVIOUS"
++    const val ACTION_NEXT = "expo.modules.audio.action.NEXT"
++    const val ACTION_CYCLE_PLAY_MODE = "expo.modules.audio.action.CYCLE_PLAY_MODE"
++    const val ACTION_TOGGLE_LYRICS = "expo.modules.audio.action.TOGGLE_LYRICS"
++
+     const val SEEK_INTERVAL_MS = 10000L
+   }
+ }
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
+index 839aaef..347a2bd 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
+@@ -8,9 +8,10 @@ import androidx.media3.session.SessionResult
+ import androidx.annotation.OptIn
+ import androidx.media3.common.util.UnstableApi
+ import com.google.common.util.concurrent.ListenableFuture
++import expo.modules.audio.AudioPlayer
+ 
+ @OptIn(UnstableApi::class)
+-class AudioMediaSessionCallback : MediaSession.Callback {
++class AudioMediaSessionCallback(private val player: AudioPlayer? = null) : MediaSession.Callback {
+   override fun onConnect(
+     session: MediaSession,
+     controller: MediaSession.ControllerInfo
+@@ -24,17 +25,20 @@ class AudioMediaSessionCallback : MediaSession.Callback {
+             .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+             .add(Player.COMMAND_SEEK_FORWARD)
+             .add(Player.COMMAND_SEEK_BACK)
+-            // Remove track navigation commands
+-            .remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+-            .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+-            .remove(Player.COMMAND_SEEK_TO_PREVIOUS)
+-            .remove(Player.COMMAND_SEEK_TO_NEXT)
++            // Enable track navigation (previous/next) so lock-screen controls can show them.
++            // SystemUI checks COMMAND_SEEK_TO_PREVIOUS/NEXT (non-media-item variants) to render the buttons.
++            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
++            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
++            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
++            .add(Player.COMMAND_SEEK_TO_NEXT)
+             .build()
+         )
+         .setAvailableSessionCommands(
+           MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+             .add(SessionCommand(AudioControlsService.ACTION_SEEK_BACKWARD, Bundle.EMPTY))
+             .add(SessionCommand(AudioControlsService.ACTION_SEEK_FORWARD, Bundle.EMPTY))
++            .add(SessionCommand(AudioControlsService.ACTION_CYCLE_PLAY_MODE, Bundle.EMPTY))
++            .add(SessionCommand(AudioControlsService.ACTION_TOGGLE_LYRICS, Bundle.EMPTY))
+             .build()
+         )
+         .build()
+@@ -56,6 +60,12 @@ class AudioMediaSessionCallback : MediaSession.Callback {
+       AudioControlsService.ACTION_SEEK_BACKWARD -> {
+         session.player.seekTo(session.player.currentPosition - AudioControlsService.SEEK_INTERVAL_MS)
+       }
++      AudioControlsService.ACTION_CYCLE_PLAY_MODE -> {
++        player?.notifyMediaCommand("cyclePlayMode")
++      }
++      AudioControlsService.ACTION_TOGGLE_LYRICS -> {
++        player?.notifyMediaCommand("toggleLyrics")
++      }
+     }
+     return super.onCustomCommand(session, controller, command, args)
+   }
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/MetadataInjectingPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/MetadataInjectingPlayer.kt
+index 18203a3..cbfa944 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/MetadataInjectingPlayer.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/MetadataInjectingPlayer.kt
+@@ -16,12 +16,41 @@ import java.util.IdentityHashMap
+ // metadata updates without replacing the active media item on the real ExoPlayer instance.
+ @UnstableApi
+ internal class MetadataInjectingPlayer(
+-  player: Player
++  player: Player,
++  private val onMediaCommand: ((String) -> Unit)? = null
+ ) : ForwardingPlayer(player) {
+   private val handler = Handler(applicationLooper)
+   private val listeners = IdentityHashMap<Player.Listener, Player.Listener>()
+   private var injectedMetadata: Metadata? = null
+ 
++  override fun getAvailableCommands(): Player.Commands {
++    return super.getAvailableCommands().buildUpon()
++      .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
++      .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
++      .build()
++  }
++
++  override fun hasPreviousMediaItem(): Boolean = true
++
++  override fun hasNextMediaItem(): Boolean = true
++
++  override fun seekToPreviousMediaItem() {
++    // Intercept instead of forwarding: navigation is handled by the JS playback controller
++    onMediaCommand?.invoke("previous")
++  }
++
++  override fun seekToNextMediaItem() {
++    onMediaCommand?.invoke("next")
++  }
++
++  override fun seekToPrevious() {
++    onMediaCommand?.invoke("previous")
++  }
++
++  override fun seekToNext() {
++    onMediaCommand?.invoke("next")
++  }
++
+   override fun addListener(listener: Player.Listener) {
+     val forwardingListener = synchronized(listeners) {
+       listeners.getOrPut(listener) { MetadataForwardingListener(listener) }

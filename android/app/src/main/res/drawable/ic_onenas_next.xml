@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 系统媒体控件/通知里的「下一曲」。与 App 内播放按钮同形（取自 src/icos 下 mdi skip next 图标），
+     替换掉 media3 自带的 media3_icon_next。系统会按主题单色着色，所以只用纯白。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16 18h2V6h-2M6 18l8.5-6L6 6z" />
+</vector>

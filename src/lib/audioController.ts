@@ -56,6 +56,8 @@ function startPoller() {
       if (st) {
         applyStatus(st)
       }
+      // 通知栏/锁屏上两个新按钮的状态补偿：只在值不一致时推一次
+      syncStateToNativeIfNeeded()
     } catch (e) {
       console.warn('[np] poll error', e)
     }
@@ -69,14 +71,28 @@ function stopPoller() {
   }
 }
 
+// 已经推给原生侧的值。只比对、只推差异，用来保证通知栏/锁屏上那两个新按钮显示的是当前状态：
+// 订阅只覆盖「改动的那一刻」，首次激活 MediaSession 或原生服务重新绑定后，原生侧仍是默认值
+// （顺序播放 / 歌词关），图标就会是错的。
+let pushedPlayMode: string | null = null
+let pushedLyricsToggle: boolean | null = null
+
 function syncPlayModeToNative() {
   const mode = useNavidromePlayerStore.getState().playMode
+  pushedPlayMode = mode
   try { (player as any)?.updatePlayMode?.(mode) } catch {}
 }
 
 function syncLyricsToggleToNative() {
   const enabled = useNavidromePlaybackStore.getState().lyricInjectSystem
+  pushedLyricsToggle = enabled
   try { (player as any)?.updateLyricsToggle?.(enabled) } catch {}
+}
+
+function syncStateToNativeIfNeeded() {
+  if (!player || !lockScreenActive) return
+  if (useNavidromePlayerStore.getState().playMode !== pushedPlayMode) syncPlayModeToNative()
+  if (useNavidromePlaybackStore.getState().lyricInjectSystem !== pushedLyricsToggle) syncLyricsToggleToNative()
 }
 
 function ensurePlayer(): AudioPlayer | null {
@@ -138,6 +154,9 @@ function safeUpdateLockScreen(server: NavidromeServerConfig | null, song: Navidr
         // First activation rebuilds the MediaSession once; afterwards update in place to avoid flicker/reload
         player.setActiveForLockScreen(true, meta)
         lockScreenActive = true
+        // 原生侧刚建好会话时播放模式/歌词开关还是默认值，让状态轮询把真实值推过去
+        pushedPlayMode = null
+        pushedLyricsToggle = null
       } else {
         player.updateLockScreenMetadata(meta)
       }
