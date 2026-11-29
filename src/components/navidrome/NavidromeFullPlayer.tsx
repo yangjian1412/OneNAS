@@ -30,6 +30,11 @@ interface Props {
 
 type Panel = 'cover' | 'lyrics' | 'queue'
 
+// 歌词一行的可见高度 = lineHeight + 行内上下 padding。长句会折行，所以这只是单行时的
+// 高度，用来估算「让首行/末行也能居中」所需的上下留白，不用于计算滚动位置。
+const LYRIC_LINE_HEIGHT = 36
+const LYRIC_ROW_PADDING = 2
+
 function formatTime(s: number): string {
   if (!s || s <= 0) return '0:00'
   const total = Math.floor(s)
@@ -399,32 +404,100 @@ function LyricsPanel({
   const scrollRef = useRef<ScrollView>(null)
   const lastIdxRef = useRef(-1)
 
+  // 歌词行高不固定（长句会折行、当前行还额外放大），所以不能用 index × 固定行高 去估算
+  // 滚动位置：那样误差会随行号一路累积，当前行越往后越偏下，甚至滚出屏幕。这里改用每行
+  // onLayout 实测到的真实 y 和高度来居中。普通 ScrollView 不做虚拟化，所有行都已渲染，
+  // 因此每行都能测到，不需要换成虚拟列表。
+  const linesKey = `${song.id}|${lang ?? ''}|${lines.length}`
+  const boxesRef = useRef<{ key: string; items: { y: number; h: number }[] }>({ key: '', items: [] })
+  const viewHRef = useRef(0)
+  const contentHRef = useRef(0)
+  // 上一次居中时用的那一行的实测位置，用来判断"测量变了需要纠正"和"没变就别动"
+  const centeredRef = useRef<{ y: number; h: number } | null>(null)
+  const [viewH, setViewH] = useState(0)
+  // 实测到位的信号（视口尺寸 / 内容尺寸 / 当前行位置变化），用来触发一次重试居中
+  const [measureEpoch, setMeasureEpoch] = useState(0)
+
+  // 换歌、换歌词语言：旧行的实测位置不能复用，上次滚到第几行也不该沿用
+  useEffect(() => { lastIdxRef.current = -1; centeredRef.current = null }, [linesKey])
+
   useEffect(() => {
-    if (!synced) return
-    if (currentIdx === lastIdxRef.current) return
+    if (!synced || currentIdx < 0) return
+    const store = boxesRef.current
+    const vh = viewHRef.current
+    const box = store.key === linesKey ? store.items[currentIdx] : undefined
+    // 实测还没到位（首帧、刚换歌）：不记录已滚动行号，等下一个实测信号再重试
+    if (!box || vh <= 0) return
+    const prev = lastIdxRef.current
+    const done = centeredRef.current
+    const sameLine = prev === currentIdx
+    // 已经居过中，且这一行的实测位置没变 → 什么都不做（也不要跟用户手动翻看的动作抢滚动）
+    if (sameLine && done && done.y === box.y && done.h === box.h) return
+    const target = Math.min(
+      Math.max(0, box.y - (vh - box.h) / 2),
+      Math.max(0, contentHRef.current - vh),
+    )
+    if (sameLine) {
+      // 只是实测刷新（例如上下留白首次生效、整列整体位移）：纠正位置，不加动画
+      scrollRef.current?.scrollTo({ y: target, animated: false })
+    } else {
+      // 跨度大（拖进度条、换歌）时直接瞬移，否则 Android 上会看到一段长距离滑动
+      scrollRef.current?.scrollTo({ y: target, animated: prev >= 0 && Math.abs(currentIdx - prev) <= 5 })
+    }
     lastIdxRef.current = currentIdx
-    if (currentIdx < 0) return
-    const y = Math.max(0, currentIdx * 36 - 200)
-    scrollRef.current?.scrollTo({ y, animated: true })
-  }, [currentIdx, synced])
+    centeredRef.current = { y: box.y, h: box.h }
+  }, [currentIdx, synced, measureEpoch, linesKey])
+
+  // 上下留白按视口高度算：固定留白（原先写死 100）时第一句最多只能停在距顶 100px 处，
+  // 永远不可能居中。留白 = 半个视口 - 半个行高，此时居中的目标偏移正好是 0。
+  const padV = Math.max(100, Math.floor(viewH / 2) - LYRIC_LINE_HEIGHT / 2)
 
   const renderStructured = () => (
     <ScrollView
       ref={scrollRef}
       style={{ flex: 1 }}
-      contentContainerStyle={{ paddingVertical: 100, paddingHorizontal: 24 }}
+      contentContainerStyle={{ paddingTop: padV, paddingBottom: padV, paddingHorizontal: 24 }}
       showsVerticalScrollIndicator={false}
+      onLayout={(e) => {
+        // 先把数值取出来再用：不要把事件对象闭包进 setState 更新器（Android 上会被复用）
+        const { height } = e.nativeEvent.layout
+        viewHRef.current = height
+        setViewH(height)
+        setMeasureEpoch((n) => n + 1)
+      }}
+      onContentSizeChange={(_w, h) => {
+        contentHRef.current = h
+        setMeasureEpoch((n) => n + 1)
+      }}
     >
       {lines.map((l, i) => (
-        <TouchableOpacity key={i} activeOpacity={0.7} onPress={() => onSeek(l.start / 1000)}>
+        <TouchableOpacity
+          key={i}
+          activeOpacity={0.7}
+          onPress={() => onSeek(l.start / 1000)}
+          // 行间距放在行容器上（原先是 Text 的 marginVertical）：这样 onLayout 测到的是
+          // 包含间距的整行高度，与相邻行的间距一致，居中时不会差出几像素
+          style={{ paddingVertical: LYRIC_ROW_PADDING }}
+          onLayout={(e) => {
+            const { y, height } = e.nativeEvent.layout
+            const store = boxesRef.current
+            if (store.key !== linesKey) boxesRef.current = { key: linesKey, items: [] }
+            const prev = boxesRef.current.items[i]
+            boxesRef.current.items[i] = { y, h: height }
+            // 当前行自己的位置/高度变了（换行、上下留白生效）→ 通知一次去纠正居中。
+            // 只针对当前行，避免几十上百行都去 setState。
+            if (i === currentIdx && (!prev || prev.y !== y || prev.h !== height)) {
+              setMeasureEpoch((n) => n + 1)
+            }
+          }}
+        >
           <Text
             style={{
               fontSize: i === currentIdx ? 18 : 15,
               fontWeight: i === currentIdx ? '700' : '400',
               color: i === currentIdx ? primary : textMuted,
-              lineHeight: 36,
+              lineHeight: LYRIC_LINE_HEIGHT,
               textAlign: 'center',
-              marginVertical: 2,
             }}
           >
             {l.value}
