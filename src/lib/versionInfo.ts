@@ -63,8 +63,9 @@ export const SERVICE_VERSIONS: ServiceVersionInfo[] = [
   {
     key: 'navidrome',
     name: 'Navidrome',
-    version: '1.0.3',
+    version: '1.0.4',
     entries: [
+      { version: '1.0.4', items: ['系统播放器加「词」按钮，直接开关系统播放器歌词', '歌曲长按菜单加「歌曲信息」详情', '全屏播放器的歌词当前行居中显示'] },
       { version: '1.0.3', items: ['歌单管理与歌曲操作（多选、增删歌曲）'] },
       { version: '1.0.2', items: ['歌词三种显示模式（桌面悬浮/系统播放器/锁屏）'] },
       { version: '1.0.1', items: ['后台播放与完整播放器'] },
