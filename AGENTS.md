@@ -188,7 +188,27 @@ Alternative file backend. Switch via Settings → 服务设置 → 文件管理 
 - **Resource info**: `webDavGetResourceInfo(server, path)` — `PROPFIND Depth:0` returns `{ path, name, isDir, size, modified }`.
 - **Unsupported in WebDAV mode (UI 完全隐藏)**：search header 图标、share 管理 header 图标、详情 modal 中 checksum 区域、action sheet "打包下载"（仅 filebrowser）。底层函数（`fmSearchStream` / `fmGetShares` / `fmCreateShare` / `fmDeleteShare` / `fmGetFileChecksum`）保留 stub 返回 `ok:false` 兜底。
 
+## FileBrowser Quantum（fbq）第三文件后端
+
+FileBrowser 已归档，**fbq（FileBrowser Quantum）是它的活跃分支**，但 API 形态与 `filebrowser.ts` 不兼容，所以是独立客户端 `src/lib/api/fbq.ts`，不是给 filebrowser.ts 加分支。
+
+- **切换**：设置 → 服务设置 → 文件管理 → `FileBrowser / WebDAV / FBQ`（`appStore.fileBackend`，三态持久化）。配置独立：`appStore.fbqServer`（`FBQConfig { id,name,url,username,password,apiToken?,source? }`），不进 `servers[]`（照 WebDAV / Portainer 惯例）。`url` 里要包含 fbq 的 `http.baseURL` 前缀（`ServerConfig` 装不下 basePath，所以不能用 `buildUrl()`）。
+- **路由全部改 query 参数**（Go 1.22 ServeMux 精确匹配）：旧的 `/api/resources/{path}`、`/api/raw/{path}` 在 fbq 上 **404**。列目录/详情 `GET /api/resources?path=&source=`，建目录 `POST ...&isDir=true`，上传 `POST ...&override=true`，删除 `DELETE ...?path=&source=`，下载/打包 `GET /api/resources/download?file=<path>&source=&algo=zip`（`file` 可重复）。
+- **改名/复制/移动 = `PATCH /api/resources` + JSON body** `{items:[{fromSource,fromPath,toSource,toPath}],action:'copy'|'move'|'rename'}`；`207` = 部分成功（响应里 `failed[]` 要报错），`409` = 冲突。
+- **每个请求都要 `source`（存储源）**：可访问源用 `GET /api/settings/sources` 枚举。模块内保存 activeSource（`setActiveSource`/`getActiveSource`），这样 `fileManager.ts` 的函数签名不变；多于一源时文件页顶栏显示切换器。
+- **认证**：`POST /api/auth/login` 响应体是**裸 JWT**（返回 JSON 说明被登录策略挡住）。请求可带 `Authorization: Bearer <jwt>` 或 `?auth=<jwt>`（服务端 `ExtractToken` 优先读 query）——图片/播放器这类不能加 header 的地方用 `?auth=`，取舍同 Jellyfin DLNA 的 `api_key`（仅本机/内网可见）。可选长期 API Token（`FBQConfig.apiToken`）填了优先。
+- **重要限制**：配了长期 API Token 时 fbq 不给 `viewToken`（`requireWebSessionForViewToken` 只认网页会话型 token），于是 `/media/stream`、转码都不可用 → 音视频自动降级到 `resources/download` 直链（`supportsInlineView()` 判断）。
+- **列表响应结构**：`{type:'directory',source,path,folders[],files[],viewToken}`，条目用 `type:'directory'` 判断目录（不是 `isDir`），目录 path 带尾斜杠，根目录拼法不同 → `mapItem()`/`joinPath()` 统一归一化成 `/a/b/c` 形式，与其它后端一致。
+- **分发层的字段名要显式映射**：`fbq.listFiles` / `fbq.getFileChecksum` 返回的是 `data`，而 `fileManager.listDir` / `fileManager.getFileChecksum` 对上暴露的键是 `files` / `hash`。必须手写映射 —— TS **不会**报错（非字面量返回值的多余字段是合法的结构兼容），出问题的表现是「请求 200、条目 N 条，页面却是空的」这种静默 bug，靠类型检查抓不出来。
+- **内联播放**：`GET /api/media/stream?source=&file=&viewToken=`（Range 友好）。`viewToken` 来自 listing，或 `POST /api/resources/view-token?source=`（**按源**发放，按源缓存 + 到期前复用）。
+- **服务端转码（仅 v2.2+）**：`POST /api/media/transcode/sessions` → `GET /media/transcode/sessions/{id}/index.m3u8` → 客户端把清单里的分段/`EXT-X-MAP` URI 改写成绝对 URL 并补 `?auth=` → 写到 cache 目录当本地 m3u8 播放（Media3 能播本地清单 + 远程分段），播放期间按服务端给的间隔 `PATCH .../heartbeat`，退出时 `DELETE` 会话。**能力探测**：`GET /media/transcode/sessions` 非 404 才显示「转码播放」按钮（v2.1.x 没有这套路由）。
+- **字幕**：`GET /api/media/metadata`（字幕轨列表，内嵌 + 外挂都列出来）+ `GET /api/media/subtitles?path=&name=&embedded=true`（文本）。**expo-video 不支持外挂字幕文件**，所以自己解析 SRT/VTT（`src/lib/subtitles.ts`）并叠加渲染，用 `player.timeUpdateEventInterval` + `timeUpdate` 事件同步时间，不 patch expo-video。
+- **本期不做**：列表缩略图（`/api/resources/preview`，用户明确不要）。搜索 `GET /api/tools/search?query=&sources=csv` 无流式接口 → `fmSearchStream` 签名不变，内部一次取完再喂 `onItem`。
+- 参考源码在 `ref-src/filebrowser-quantum-src/`（`.gitignore` 已忽略），路由权威来源 `backend/internal/web/httpRouter.go`。
+
 ## Service page conventions (drawer + screen + store)
+
+
 
 Every service page (jellyfin, emby, navidrome, audiobookshelf, talebook, aria2, qbittorrent, openlist) MUST follow these conventions.
 

@@ -28,6 +28,14 @@ export const SERVICE_VERSIONS: ServiceVersionInfo[] = [
     entries: [{ version: '1.0.0', items: ['上线 WebDAV 后端：浏览、上传、下载、预览'] }],
   },
   {
+    key: 'fbq',
+    name: 'FBQ',
+    version: '1.0.0',
+    entries: [
+      { version: '1.0.0', items: ['上线 FileBrowser Quantum 后端：浏览、搜索、分享、打包下载、预览与播放（含服务端字幕/转码）'] },
+    ],
+  },
+  {
     key: 'unraid',
     name: 'Unraid',
     version: '1.0.0',
