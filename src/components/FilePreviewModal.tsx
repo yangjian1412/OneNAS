@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { View, Text, ScrollView, TextInput, TouchableOpacity, ActivityIndicator, Modal, Alert, Platform, StatusBar, StyleSheet, Image, Pressable, PanResponder, KeyboardAvoidingView } from 'react-native'
 import * as FileSystem from 'expo-file-system/legacy'
 import { startActivityAsync } from 'expo-intent-launcher'
@@ -7,13 +7,15 @@ import { useAudioPlayer, setAudioModeAsync, setIsAudioActiveAsync } from 'expo-a
 import { useTheme } from '@/lib/theme'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { getFileContent, saveFileContent } from '@/lib/api/filebrowser'
+import * as fbq from '@/lib/api/fbq'
+import { parseSubtitles, cueAt, type SubtitleCue } from '@/lib/subtitles'
 import { getFileCategory, getFileIcon } from '@/lib/fileTypes'
 import { buildUrl } from '@/lib/api/client'
 import { useImmersive } from '@/lib/immersive'
 import Icon from '@/components/Icon'
-import { getRawFileUrl } from '@/lib/api/fileManager'
+import { getRawFileUrl, getAuthHeaders } from '@/lib/api/fileManager'
 import { webDavDownloadUrl, webDavAuthHeader, webDavGetResourceInfo, webDavUpload } from '@/lib/api/webdav'
-import type { FileItem, ServerConfig, WebDavConfig, FileBackend } from '@/types'
+import type { FileItem, ServerConfig, WebDavConfig, FBQConfig, FileBackend } from '@/types'
 
 const encodeRemotePath = (path: string) => path.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/')
 
@@ -50,11 +52,19 @@ interface Props {
   token: string
   backend: FileBackend
   webdavServer: WebDavConfig | null
+  fbqServer?: FBQConfig | null
   onClose: () => void
   onRefresh?: () => void
 }
 
-export default function FilePreviewModal({ visible, file, server, token, backend, webdavServer, onClose, onRefresh }: Props) {
+// fbq 的音视频走服务端流式接口，转码会话可选（只有 v2.2 有）
+interface FbqMedia {
+  cfg: FBQConfig
+  item: FileItem
+  token: string
+}
+
+export default function FilePreviewModal({ visible, file, server, token, backend, webdavServer, fbqServer, onClose, onRefresh }: Props) {
   const t = useTheme()
   const insets = useSafeAreaInsets()
   const [content, setContent] = useState('')
@@ -68,10 +78,30 @@ export default function FilePreviewModal({ visible, file, server, token, backend
   const category = file ? getFileCategory(file.name) : 'other'
   const isTextLike = category === 'text' || category === 'html'
 
-  const rawUrl = file ? getRawFileUrl(server, token, file.path, backend, webdavServer) : ''
-  const authHeaders: Record<string, string> = backend === 'webdav' && webdavServer
-    ? { Authorization: webDavAuthHeader(webdavServer) }
-    : { 'X-Auth': token }
+  const rawUrl = file ? getRawFileUrl(server, token, file.path, backend, webdavServer, fbqServer) : ''
+  const authHeaders: Record<string, string> = getAuthHeaders(server, token, backend, webdavServer, fbqServer)
+  const fbqMedia: FbqMedia | null = file && backend === 'fbq' && fbqServer
+    ? { cfg: fbqServer, item: file, token }
+    : null
+  // fbq 的音视频走 /api/media/stream（Range 友好，能直接拖动进度）；拿不到内联凭证时退回下载直链
+  const [mediaInfo, setMediaInfo] = useState<{ url: string; viewToken: string | null } | null>(null)
+  useEffect(() => {
+    if (!visible || !file) { setMediaInfo(null); return }
+    if (category !== 'video' && category !== 'audio') return
+    if (!fbqMedia) { setMediaInfo({ url: rawUrl, viewToken: null }); return }
+    let cancelled = false
+    setMediaInfo(null)
+    ;(async () => {
+      fbq.setConfig(fbqMedia.cfg)
+      if (!fbq.supportsInlineView(fbqMedia.cfg)) { if (!cancelled) setMediaInfo({ url: rawUrl, viewToken: null }); return }
+      const viewToken = await fbq.ensureViewToken(fbqMedia.cfg, fbqMedia.item.viewToken)
+      if (cancelled) return
+      setMediaInfo(viewToken
+        ? { url: fbq.streamUrl(fbqMedia.cfg, fbqMedia.item.path, viewToken, fbqMedia.token), viewToken }
+        : { url: rawUrl, viewToken: null })
+    })()
+    return () => { cancelled = true }
+  }, [visible, file?.path, category, backend, rawUrl, fbqServer?.url, token])
 
   useEffect(() => {
     if (!visible || !file || !isTextLike) return
@@ -94,6 +124,22 @@ export default function FilePreviewModal({ visible, file, server, token, backend
           Alert.alert('加载失败', e?.message ?? '')
         } finally { setLoading(false) }
       })()
+      return
+    }
+    if (backend === 'fbq') {
+      // fbq 的文本走 download 端点拿原始字节，自己按 GBK 链解码
+      if (!fbqServer) { setLoading(false); return }
+      fbq.setConfig(fbqServer)
+      fbq.getFileContent(fbqServer, file.path).then((res) => {
+        if (res.ok) {
+          setContent(res.data)
+          setEditContent(res.data)
+          initialContentRef.current = res.data
+        } else {
+          Alert.alert('加载失败', res.error ?? '')
+        }
+        setLoading(false)
+      })
       return
     }
     getFileContent(server, token, file.path).then((res) => {
@@ -121,6 +167,20 @@ export default function FilePreviewModal({ visible, file, server, token, backend
         onRefresh?.()
       } else {
         Alert.alert('保存失败', 'WebDAV 上传失败')
+      }
+      return
+    }
+    if (backend === 'fbq' && fbqServer) {
+      fbq.setConfig(fbqServer)
+      const result = await fbq.saveFileContent(fbqServer, file.path, editContent)
+      setSaving(false)
+      if (result.ok) {
+        setContent(editContent)
+        initialContentRef.current = editContent
+        setEditing(false)
+        onRefresh?.()
+      } else {
+        Alert.alert('保存失败', result.error ?? '')
       }
       return
     }
@@ -184,9 +244,22 @@ export default function FilePreviewModal({ visible, file, server, token, backend
         ) : category === 'image' ? (
           <ImageFromUrl url={rawUrl} headers={authHeaders} fileName={file.name} />
         ) : category === 'video' ? (
-          <VideoViewer url={rawUrl} headers={authHeaders} />
+          fbqMedia && !mediaInfo ? (
+            <View style={styles.center}>
+              <ActivityIndicator size="large" color={t.primary} />
+              <Text style={{ color: t.textMuted, marginTop: 10, fontSize: 13 }}>正在准备播放…</Text>
+            </View>
+          ) : (
+            <VideoViewer url={mediaInfo?.url || rawUrl} headers={authHeaders} fbqMedia={fbqMedia} viewToken={mediaInfo?.viewToken ?? null} />
+          )
         ) : category === 'audio' ? (
-          <AudioPlayer url={rawUrl} headers={authHeaders} fileName={file.name} filePath={file.path} />
+          fbqMedia && !mediaInfo ? (
+            <View style={styles.center}>
+              <ActivityIndicator size="large" color={t.primary} />
+            </View>
+          ) : (
+            <AudioPlayer url={mediaInfo?.url || rawUrl} headers={authHeaders} fileName={file.name} filePath={file.path} />
+          )
         ) : category === 'html' && !editing ? (
           <HtmlSourceView url={rawUrl} headers={authHeaders} />
         ) : category === 'pdf' || category === 'system' ? (
@@ -356,17 +429,155 @@ function HtmlSourceView({ url, headers }: { url: string; headers: Record<string,
   )
 }
 
-function VideoViewer({ url, headers }: { url: string; headers: Record<string, string> }) {
+// fbq 视频：字幕轨来自服务端（内嵌 + 外挂都能抽），转码会话只有 v2.2+ 有。
+// expo-video 不支持外挂字幕文件，所以这里解析 SRT/VTT 自己渲染一层。
+function VideoViewer({ url, headers, fbqMedia, viewToken }: {
+  url: string
+  headers: Record<string, string>
+  fbqMedia?: FbqMedia | null
+  viewToken?: string | null
+}) {
   const player = useVideoPlayer({ uri: url, headers })
+  const [tracks, setTracks] = useState<Array<{ name: string; language: string; title: string; embedded: boolean }>>([])
+  const [trackIndex, setTrackIndex] = useState(-1)
+  const [subtitle, setSubtitle] = useState('')
+  const cuesRef = useRef<SubtitleCue[]>([])
+  const [transcode, setTranscode] = useState<{ id: string; uri: string; heartbeatMs: number } | null>(null)
+  const [transcodeSupported, setTranscodeSupported] = useState(false)
+  const [transcodeBusy, setTranscodeBusy] = useState(false)
+  const [transcodeNote, setTranscodeNote] = useState('')
+
+  const cfgUrl = fbqMedia?.cfg?.url
+  const itemPath = fbqMedia?.item?.path
+
+  useEffect(() => {
+    if (!fbqMedia || !itemPath) return
+    let cancelled = false
+    void fbq.subtitleTracks(fbqMedia.cfg, itemPath).then((list) => {
+      if (cancelled) return
+      setTracks(list)
+      // 有内嵌/外挂字幕时默认开第一条，符合「直接能看」的预期
+      if (list.length > 0) setTrackIndex(0)
+    })
+    return () => { cancelled = true }
+  }, [cfgUrl, itemPath])
+
+  useEffect(() => {
+    if (!fbqMedia || !itemPath || trackIndex < 0 || trackIndex >= tracks.length) {
+      cuesRef.current = []
+      setSubtitle('')
+      return
+    }
+    let cancelled = false
+    const track = tracks[trackIndex]
+    void fbq.subtitleContent(fbqMedia.cfg, itemPath, track).then((res) => {
+      if (cancelled) return
+      if (!res.ok) { setSubtitle(''); cuesRef.current = []; Alert.alert('字幕', res.error ?? ''); return }
+      cuesRef.current = parseSubtitles(res.data)
+    })
+    return () => { cancelled = true }
+  }, [trackIndex, tracks, cfgUrl, itemPath])
+
+  useEffect(() => {
+    // 时间同步：按 0.3s 间隔取 currentTime，只在字幕文本变化时 setState
+    try { (player as any).timeUpdateEventInterval = 0.3 } catch { /* 旧版本没有该属性 */ }
+    const sub = (player as any).addListener?.('timeUpdate', (payload: any) => {
+      if (!cuesRef.current.length) return
+      const cue = cueAt(cuesRef.current, Number(payload?.currentTime) || 0)
+      const text = cue ? cue.text : ''
+      setSubtitle((prev) => (prev === text ? prev : text))
+    })
+    return () => { sub?.remove?.() }
+  }, [player])
+
+  useEffect(() => {
+    if (!fbqMedia || !viewToken) { setTranscodeSupported(false); return }
+    let cancelled = false
+    void fbq.supportsTranscode(fbqMedia.cfg).then((ok) => { if (!cancelled) setTranscodeSupported(ok) })
+    return () => { cancelled = true }
+  }, [cfgUrl, viewToken])
+
+  // 转码会话有超时回收，播放期间按服务端给的间隔发心跳
+  useEffect(() => {
+    if (!fbqMedia || !transcode) return
+    const session = transcode
+    const timer = setInterval(() => {
+      void fbq.touchTranscode(fbqMedia.cfg, session.id, Number((player as any).currentTime) || 0, !(player as any).playing)
+    }, session.heartbeatMs)
+    return () => {
+      clearInterval(timer)
+      void fbq.stopTranscode(fbqMedia.cfg, session.id)
+    }
+  }, [transcode, cfgUrl])
+
+  const cycleSubtitle = () => {
+    if (tracks.length === 0) return
+    setTrackIndex((prev) => (prev + 1 > tracks.length ? -1 : prev + 1))
+  }
+
+  const toggleTranscode = async () => {
+    if (!fbqMedia || !viewToken) return
+    if (transcode) {
+      try { player.replace({ uri: url, headers }) } catch { /* 忽略 */ }
+      void fbq.stopTranscode(fbqMedia.cfg, transcode.id)
+      setTranscode(null)
+      setTranscodeNote('')
+      return
+    }
+    setTranscodeBusy(true)
+    setTranscodeNote('正在请求服务端转码…')
+    const result = await fbq.prepareTranscode(fbqMedia.cfg, itemPath ?? '', viewToken, fbqMedia.token)
+    setTranscodeBusy(false)
+    if (!result.ok) {
+      setTranscodeNote('')
+      Alert.alert('转码不可用', result.error ?? '')
+      return
+    }
+    try {
+      player.replace({ uri: result.fileUri })
+      setTranscode({ id: result.sessionId, uri: result.fileUri, heartbeatMs: result.heartbeatIntervalSec * 1000 })
+      setTranscodeNote('已切换为服务端转码')
+    } catch (e: any) {
+      void fbq.stopTranscode(fbqMedia.cfg, result.sessionId)
+      setTranscodeNote('')
+      Alert.alert('转码播放失败', e?.message ?? '')
+    }
+  }
+
+  const subtitleLabel = trackIndex < 0
+    ? '字幕 关'
+    : `字幕 ${tracks[trackIndex]?.title || tracks[trackIndex]?.language || tracks[trackIndex]?.name || '开'}`
 
   return (
     <View style={styles.mediaContainer}>
-      <VideoView
-        player={player}
-        style={styles.mediaPlayer}
-        allowsFullscreen
-        allowsPictureInPicture
-      />
+      <View style={styles.mediaPlayer}>
+        <VideoView
+          player={player}
+          style={styles.mediaPlayer}
+          allowsFullscreen
+          allowsPictureInPicture
+        />
+        {subtitle ? (
+          <View pointerEvents="none" style={styles.subtitleBox}>
+            <Text style={styles.subtitleText}>{subtitle}</Text>
+          </View>
+        ) : null}
+      </View>
+      {(tracks.length > 0 || transcodeSupported) && (
+        <View style={styles.mediaToolbar}>
+          {tracks.length > 0 ? (
+            <TouchableOpacity style={styles.mediaToolButton} onPress={cycleSubtitle}>
+              <Text style={styles.mediaToolText}>{subtitleLabel}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {transcodeSupported ? (
+            <TouchableOpacity style={styles.mediaToolButton} onPress={toggleTranscode} disabled={transcodeBusy}>
+              <Text style={styles.mediaToolText}>{transcodeBusy ? '转码中…' : transcode ? '关闭转码' : '转码播放'}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {transcodeNote ? <Text style={styles.mediaToolNote} numberOfLines={1}>{transcodeNote}</Text> : null}
+        </View>
+      )}
     </View>
   )
 }
@@ -522,6 +733,13 @@ const styles = StyleSheet.create({
   editor: { flex: 1, padding: 16, fontSize: 14, lineHeight: 22, fontFamily: 'monospace', borderWidth: 0, borderRadius: 0 },
   mediaContainer: { flex: 1, backgroundColor: '#000' },
   mediaPlayer: { flex: 1 },
+  // fbq 视频的字幕层与工具条（字幕轨切换 / 服务端转码开关）
+  subtitleBox: { position: 'absolute', left: 16, right: 16, bottom: 24, alignItems: 'center' },
+  subtitleText: { color: '#fff', fontSize: 17, textAlign: 'center', textShadowColor: '#000', textShadowRadius: 4, textShadowOffset: { width: 0, height: 1 } },
+  mediaToolbar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: '#111' },
+  mediaToolButton: { borderWidth: 1, borderColor: '#444', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 },
+  mediaToolText: { color: '#ddd', fontSize: 13 },
+  mediaToolNote: { color: '#888', fontSize: 12, flex: 1 },
   audioContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 32 },
   audioPlayBtn: { width: 80, height: 80, borderRadius: 40, justifyContent: 'center', alignItems: 'center', marginVertical: 24 },
   
