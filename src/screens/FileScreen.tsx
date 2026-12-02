@@ -3,9 +3,9 @@ import { View, Text, FlatList, TextInput, TouchableOpacity, ActivityIndicator, A
 import * as DocumentPicker from 'expo-document-picker'
 import { useIsFocused, useNavigation } from '@react-navigation/native'
 import { useAppStore, FileSortBy, FileSortDir } from '@/stores/appStore'
-import { ServerConfig, FileItem, ServiceConfig, ShareInfo } from '@/types'
+import { ServerConfig, FileItem, ServiceConfig, ShareInfo, FileBackend, FBQConfig } from '@/types'
 import { login, listFiles, createFolder, deleteResource, renameResource, copyResource, uploadResource, getShares, createShare, deleteShare, getResourceInfo, getFileChecksum, ResourceInfo } from '@/lib/api/filebrowser'
-import { connectFileManager, webDavToServer, listDir as fmListDir, mkdir as fmMkdir, removeFiles as fmRemoveFiles, renameFile as fmRename, copyFile as fmCopy, uploadFile as fmUpload, searchFilesStream as fmSearchStream, getShares as fmGetShares, createShare as fmCreateShare, deleteShare as fmDeleteShare, getResourceInfo as fmGetResourceInfo, getFileChecksum as fmGetChecksum } from '@/lib/api/fileManager'
+import { connectFileManager, webDavToServer, fbqToServer, listDir as fmListDir, mkdir as fmMkdir, removeFiles as fmRemoveFiles, renameFile as fmRename, copyFile as fmCopy, uploadFile as fmUpload, searchFilesStream as fmSearchStream, getShares as fmGetShares, createShare as fmCreateShare, deleteShare as fmDeleteShare, getResourceInfo as fmGetResourceInfo, getFileChecksum as fmGetChecksum } from '@/lib/api/fileManager'
 import { getFileIcon } from '@/lib/fileTypes'
 import * as Clipboard from 'expo-clipboard'
 import { useTheme } from '@/lib/theme'
@@ -20,7 +20,8 @@ import Icon from '@/components/Icon'
 import { launchAppWithFallback } from '@/lib/android-intent'
 import { buildUrl } from '@/lib/api/client'
 import { checkStoragePermission, openAllFilesSettings, enqueueDownload, enqueueDownloadWithHeader, cancelDownload, removeDownload, pollTaskProgress } from '@/lib/downloadManager'
-import { getRawFileUrl, getAuthHeaders } from '@/lib/api/fileManager'
+import { getRawFileUrl, getAuthHeaders, getArchiveUrl, getShareLink } from '@/lib/api/fileManager'
+import * as fbq from '@/lib/api/fbq'
 import { webDavAuthHeader } from '@/lib/api/webdav'
 import { getFileCategory } from '@/lib/fileTypes'
 import FilePreviewModal from '@/components/FilePreviewModal'
@@ -53,6 +54,14 @@ export default function FileScreen() {
   const fbServers = servers.filter((s) => s.type === 'filebrowser')
   const fileBackend = useAppStore((s) => s.fileBackend)
   const webdavServer = useAppStore((s) => s.webdavServer)
+  const fbqServer = useAppStore((s) => s.fbqServer)
+  // fbq 的存储源列表与当前源（多源时顶栏可切换）
+  const [fbqSources, setFbqSources] = useState<string[]>([])
+  const [fbqSource, setFbqSource] = useState('')
+  // 三种后端里只有 WebDAV 不支持搜索/分享/打包下载/checksum
+  const supportsFbFeatures = fileBackend !== 'webdav'
+  // fbq 存储源多于一个时才显示切换器
+  const supportsSourceSwitch = fileBackend === 'fbq' && fbqSources.length > 1
   const t = useTheme()
   const insets = useSafeAreaInsets()
 
@@ -193,20 +202,28 @@ export default function FileScreen() {
 
   const connect = useCallback(async (server: ServerConfig | null) => {
     setLoading(true); setError(null)
-    const result = await connectFileManager(server, fileBackend, webdavServer)
-    if (result.ok) { setToken(result.token ?? ''); setSelectedServer(server) }
-    else setError(result.error ?? '登录失败')
+    if (fileBackend === 'fbq' && fbqServer) fbq.setConfig(fbqServer)
+    const result = await connectFileManager(server, fileBackend, webdavServer, fbqServer)
+    if (result.ok) {
+      setToken(result.token ?? '')
+      setSelectedServer(server)
+      // fbq 需要知道有哪些存储源（顶栏切换用）
+      if (fileBackend === 'fbq' && fbqServer) {
+        setFbqSource(fbq.activeSource(fbqServer))
+        void fbq.listSources(fbqServer).then((names) => setFbqSources(names)).catch(() => setFbqSources([]))
+      }
+    } else setError(result.error ?? '登录失败')
     setLoading(false)
-  }, [fileBackend, webdavServer])
+  }, [fileBackend, webdavServer, fbqServer])
 
   const loadDir = useCallback(async (path: string) => {
     if (!selectedServer || !token) return
     setLoading(true); setError(null); setIsSearchResults(false)
-    const result = await fmListDir(selectedServer, token, path, fileBackend, webdavServer)
+    const result = await fmListDir(selectedServer, token, path, fileBackend, webdavServer, fbqServer)
     if (result.ok) { setFiles(sortFiles(result.files ?? [], fileSort)); setCurrentPath(path) }
     else setError(result.error ?? '加载失败')
     setLoading(false)
-  }, [selectedServer, token, fileSort, fileBackend, webdavServer])
+  }, [selectedServer, token, fileSort, fileBackend, webdavServer, fbqServer])
 
   const doSearch = useCallback(async (query: string, category: SearchCategory) => {
     if (!selectedServer || !token || !query.trim()) return
@@ -230,7 +247,8 @@ export default function FileScreen() {
           } else {
             scheduleSearchFlush()
           }
-        }
+        },
+        fileBackend, fbqServer
       )
       if (searchGenerationRef.current !== gen) return
       flushSearchResultsBuffer()
@@ -245,7 +263,7 @@ export default function FileScreen() {
       setSearchLoading(false)
       searchAbortRef.current = null
     }
-  }, [selectedServer, token, currentPath, flushSearchResultsBuffer, scheduleSearchFlush])
+  }, [selectedServer, token, currentPath, flushSearchResultsBuffer, scheduleSearchFlush, fileBackend, fbqServer])
 
   const stopSearch = useCallback(() => {
     ++searchGenerationRef.current
@@ -254,6 +272,16 @@ export default function FileScreen() {
     searchResultsBufferRef.current = []
     setSearchLoading(false)
   }, [])
+
+  // fbq 多存储源：切换后清空当前视图并回到根目录重新加载
+  const changeFbqSource = useCallback((name: string) => {
+    if (!fbqServer || name === fbq.activeSource(fbqServer)) return
+    fbq.setActiveSource(name)
+    setFbqSource(name)
+    stopSearch()
+    setIsSearchResults(false)
+    loadDir('/')
+  }, [fbqServer, loadDir, stopSearch])
 
   useEffect(() => {
     if (!searchModalOpen) {
@@ -266,24 +294,32 @@ export default function FileScreen() {
   const autoLoaded = useRef(false)
   const prevBackend = useRef(fileBackend)
   const prevWebdavUrl = useRef(webdavServer?.url)
+  const prevFbqUrl = useRef(fbqServer?.url)
+
+  // 让 fbq 客户端模块的配置跟 store 保持一致：缩略图这类地方要在渲染期直接拼 URL
+  useEffect(() => { fbq.setConfig(fbqServer ?? null) }, [fbqServer])
 
   useEffect(() => {
-    if (prevBackend.current !== fileBackend || prevWebdavUrl.current !== webdavServer?.url) {
+    if (prevBackend.current !== fileBackend || prevWebdavUrl.current !== webdavServer?.url || prevFbqUrl.current !== fbqServer?.url) {
       prevBackend.current = fileBackend
       prevWebdavUrl.current = webdavServer?.url
+      prevFbqUrl.current = fbqServer?.url
       setSelectedServer(null)
       setToken(null)
       setFiles([])
       setCurrentPath('/')
       setIsSearchResults(false)
+      setFbqSources([])
       autoLoaded.current = false
     }
-  }, [fileBackend, webdavServer])
+  }, [fileBackend, webdavServer, fbqServer])
 
   useEffect(() => {
-    if (fileBackend === 'filebrowser' && fbServers.length === 1 && !selectedServer && !token) connect(fbServers[0])
+    if (fileBackend === 'fbq') {
+      if (fbqServer && !selectedServer && !token) connect(fbqToServer(fbqServer))
+    } else if (fileBackend === 'filebrowser' && fbServers.length === 1 && !selectedServer && !token) connect(fbServers[0])
     else if (fileBackend === 'webdav' && webdavServer && !selectedServer && !token) connect(webDavToServer(webdavServer))
-  }, [fileBackend, fbServers, webdavServer, selectedServer, token, connect])
+  }, [fileBackend, fbServers, webdavServer, fbqServer, selectedServer, token, connect])
   useEffect(() => {
     if (selectedServer && token && !autoLoaded.current) {
       autoLoaded.current = true
@@ -392,8 +428,8 @@ export default function FileScreen() {
         ? `${normalizedDst}/${targetName}/`
         : `${normalizedDst}/${targetName}`
       return pickerMode === 'copy'
-        ? fmCopy(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer)
-        : fmRename(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer)
+        ? fmCopy(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer, fbqServer)
+        : fmRename(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer, fbqServer)
     }))
     const failed = results.find((r) => !r.ok)
     setActionLoading(false)
@@ -460,13 +496,13 @@ export default function FileScreen() {
     if (!selectedServer || !token || !editMode || !editText.trim()) return
     setActionLoading(true)
     let result: { ok: boolean; error?: string }
-    if (editMode === 'folder') result = await fmMkdir(selectedServer, token, remotePath(editText.trim()), fileBackend, webdavServer)
+    if (editMode === 'folder') result = await fmMkdir(selectedServer, token, remotePath(editText.trim()), fileBackend, webdavServer, fbqServer)
     else if (editMode === 'rename') {
       const target = selectedItems()[0]
       if (!target) result = { ok: false, error: '未选择文件' }
       else {
         const parent = target.path.split('/').filter(Boolean).slice(0, -1).join('/')
-        result = await fmRename(selectedServer, token, target.path, `/${parent ? `${parent}/` : ''}${editText.trim()}`, fileBackend, webdavServer)
+        result = await fmRename(selectedServer, token, target.path, `/${parent ? `${parent}/` : ''}${editText.trim()}`, fileBackend, webdavServer, fbqServer)
       }
     } else {
       result = { ok: false, error: '请使用目录选择器' }
@@ -482,7 +518,7 @@ export default function FileScreen() {
     const asset = picked.assets?.[0]
     if (!asset) return
     setLoading(true)
-    const result = await fmUpload(selectedServer, token, asset.uri, remotePath(asset.name), fileBackend, webdavServer)
+    const result = await fmUpload(selectedServer, token, asset.uri, remotePath(asset.name), fileBackend, webdavServer, fbqServer)
     if (!result.ok) Alert.alert('上传失败', result.error ?? 'Upload failed')
     else await loadDir(currentPath)
     setLoading(false)
@@ -493,6 +529,9 @@ export default function FileScreen() {
       let task
       if (fileBackend === 'webdav' && webdavServer) {
         task = await enqueueDownloadWithHeader(url, fileName, 'Authorization', webDavAuthHeader(webdavServer))
+      } else if (fileBackend === 'fbq') {
+        // fbq 用 Authorization: Bearer，DownloadManager 支持任意请求头
+        task = await enqueueDownloadWithHeader(url, fileName, 'Authorization', `Bearer ${token}`)
       } else {
         task = await enqueueDownload(url, fileName, token!)
       }
@@ -503,11 +542,17 @@ export default function FileScreen() {
     }
   }
 
+  const zipDownload = (paths: string[], name: string) => {
+    if (!selectedServer || !token) return
+    const url = getArchiveUrl(paths, fileBackend, selectedServer, fbqServer)
+    doDownload(url, `${name || 'download'}.zip`)
+  }
+
   const download = (item: FileItem) => {
     if (!selectedServer || !token) return
     if (!storageAccess) { showPermissionDialog(); return }
     closeActionSheet()
-    const url = getRawFileUrl(selectedServer, token, item.path, fileBackend, webdavServer)
+    const url = getRawFileUrl(selectedServer, token, item.path, fileBackend, webdavServer, fbqServer)
     doDownload(url, item.name)
   }
 
@@ -538,7 +583,7 @@ export default function FileScreen() {
       const selItems = selectedItems().filter((item) => !item.isDirectory)
       if (selItems.length === 0) { Alert.alert('提示', 'WebDAV 暂不支持文件夹打包下载，请逐个下载文件'); return }
       for (const item of selItems) {
-        const url = getRawFileUrl(selectedServer, token, item.path, fileBackend, webdavServer)
+        const url = getRawFileUrl(selectedServer, token, item.path, fileBackend, webdavServer, fbqServer)
         await doDownload(url, item.name)
       }
       cancelSelection()
@@ -547,26 +592,17 @@ export default function FileScreen() {
     const selItems = selectedItems()
     const selFiles = selItems.filter((item) => !item.isDirectory)
     const selDirs = selItems.filter((item) => item.isDirectory)
-    const base = buildUrl(selectedServer.protocol, selectedServer.host, selectedServer.port)
     Alert.alert('下载方式', selFiles.length > 0 ? `文件 ${selFiles.length} 个${selDirs.length > 0 ? `, 文件夹 ${selDirs.length} 个` : ''}` : `文件夹 ${selDirs.length} 个`, [
       { text: '取消', style: 'cancel' },
       { text: '打包下载 (ZIP)', onPress: async () => {
         const paths = selItems.map((item) => item.path)
-        const parent = commonParent(paths)
-        const relPaths = paths.map((p) => {
-          if (p === parent) return '.'
-          const rel = parent === '/' ? p.replace(/^\//, '') : p.slice(parent.length + 1)
-          return rel.split('/').map(encodeURIComponent).join('/')
-        })
-        const encodedParent = parent === '/' ? '' : encodeRemotePath(parent)
-        const name = parent.split('/').filter(Boolean).pop() || 'download'
-        const url = `${base}/api/raw/${encodedParent}?algo=zip&files=${relPaths.join(',')}`
-        await doDownload(url, `${name}.zip`)
+        const name = commonParent(paths).split('/').filter(Boolean).pop() || 'download'
+        zipDownload(paths, name)
         cancelSelection()
       } },
       ...(selFiles.length > 0 ? [{ text: '逐个下载', onPress: async () => {
         for (const item of selFiles) {
-          const url = `${base}/api/raw/${encodeRemotePath(item.path)}`
+          const url = getRawFileUrl(selectedServer, token, item.path, fileBackend, webdavServer, fbqServer)
           await doDownload(url, item.name)
         }
         cancelSelection()
@@ -581,7 +617,7 @@ export default function FileScreen() {
       { text: '取消', style: 'cancel' },
       { text: '删除', style: 'destructive', onPress: async () => {
         setLoading(true)
-        const r = await fmRemoveFiles(selectedServer!, token!, paths, fileBackend, webdavServer)
+        const r = await fmRemoveFiles(selectedServer!, token!, paths, fileBackend, webdavServer, fbqServer)
         if (!r.ok) Alert.alert('删除失败', r.error ?? 'Delete failed')
         cancelSelection(); await loadDir(currentPath); setLoading(false)
       } },
@@ -591,7 +627,7 @@ export default function FileScreen() {
   const loadShares = async () => {
     if (!selectedServer || !token) return
     setShareLoading(true)
-    const result = await fmGetShares(selectedServer, token, fileBackend)
+    const result = await fmGetShares(selectedServer, token, fileBackend, fbqServer)
     if (result.ok) setShares(result.data ?? [])
     setShareLoading(false)
   }
@@ -601,7 +637,7 @@ export default function FileScreen() {
     setDetailsItem(item)
     setDetailsLoading(true)
     setDetailsInfo(null)
-    const result = await fmGetResourceInfo(selectedServer!, token!, item.path, fileBackend, webdavServer, item.isDirectory)
+    const result = await fmGetResourceInfo(selectedServer!, token!, item.path, fileBackend, webdavServer, item.isDirectory, fbqServer)
     if (result.ok) setDetailsInfo(result.data ?? null)
     setDetailsLoading(false)
   }
@@ -609,10 +645,10 @@ export default function FileScreen() {
   const handleCreateShare = async () => {
     if (!selectedServer || !token || !shareCreateItem) return
     setShareCreating(true)
-    const result = await fmCreateShare(selectedServer, token, shareCreateItem.path, shareCreatePassword || undefined, shareCreateExpiry || undefined, fileBackend)
+    const result = await fmCreateShare(selectedServer, token, shareCreateItem.path, shareCreatePassword || undefined, shareCreateExpiry || undefined, fileBackend, fbqServer)
     setShareCreating(false)
     if (!result.ok) { Alert.alert('创建分享失败', result.error); return }
-    const link = `${buildUrl(selectedServer.protocol, selectedServer.host, selectedServer.port)}/share/${result.data.hash}`
+    const link = getShareLink(selectedServer, result.data.hash, fileBackend, fbqServer)
     try { await Clipboard.setStringAsync(link) } catch {}
     setShareCreateItem(null)
     showToast('链接已复制')
@@ -658,7 +694,7 @@ export default function FileScreen() {
     )
   }
 
-  // 未配置提示：FileBrowser/WebDAV 各自独立提示
+  // 未配置提示：FileBrowser / WebDAV / fbq 各自独立提示
   if (fileBackend === 'webdav' && !webdavServer) {
     return (
       <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
@@ -667,6 +703,18 @@ export default function FileScreen() {
           <Icon name="filebrowser" size={56} />
           <Text style={[styles.emptyTitle, { color: t.text }]}>尚未配置 WebDAV</Text>
           <Text style={[styles.emptySub, { color: t.textMuted }]}>到设置 → 服务设置 → 文件管理 切换并配置 WebDAV</Text>
+        </View>
+      </View>
+    )
+  }
+  if (fileBackend === 'fbq' && !fbqServer) {
+    return (
+      <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
+        <ServiceBar onServicePress={handleTopServicePress} />
+        <View style={styles.center}>
+          <Icon name="filebrowser" size={56} />
+          <Text style={[styles.emptyTitle, { color: t.text }]}>尚未配置 FBQ</Text>
+          <Text style={[styles.emptySub, { color: t.textMuted }]}>到设置 → 服务设置 → 文件管理 切换并配置 FileBrowser Quantum</Text>
         </View>
       </View>
     )
@@ -700,12 +748,12 @@ export default function FileScreen() {
         <View style={styles.headerTitle}>
           <Text style={[styles.headerTitleText, { color: t.text }]} numberOfLines={1}>{isSearchResults ? '搜索结果' : (currentPath === '/' ? '文件管理' : '文件')}</Text>
         </View>
-        {fileBackend === 'filebrowser' && (
+        {supportsFbFeatures && (
           <TouchableOpacity style={styles.headerButton} onPress={() => { loadShares(); setShareManageOpen(true) }}>
             <Icon name="shareManage" size={22} color={t.primary} />
           </TouchableOpacity>
         )}
-        {fileBackend === 'filebrowser' && (
+        {supportsFbFeatures && (
           <TouchableOpacity style={styles.headerButton} onPress={() => { setSearchQuery(''); setSearchError(null); setSearchCategory('all'); setSearchModalOpen(true) }}>
             <Icon name="search" size={22} color={t.primary} />
           </TouchableOpacity>
@@ -715,6 +763,21 @@ export default function FileScreen() {
         </TouchableOpacity>
       </View>
       
+      {!isSearchResults && supportsSourceSwitch && (
+        <View style={[styles.sourceRow, { borderBottomColor: t.border }]}>
+          <Text style={[styles.sourceLabel, { color: t.textMuted }]}>存储源</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.sourceChips}>
+            {fbqSources.map((name) => (
+              <TouchableOpacity key={name} style={[styles.sourceChip, {
+                borderColor: name === fbqSource ? t.primary : t.border,
+                backgroundColor: name === fbqSource ? t.primary : 'transparent',
+              }]} onPress={() => changeFbqSource(name)}>
+                <Text style={[styles.sourceChipText, { color: name === fbqSource ? '#fff' : t.textSecondary }]} numberOfLines={1}>{name}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+      )}
       {!isSearchResults && (
         <View style={[styles.pathRow, { borderBottomColor: t.border }]}>
           <Text style={[styles.pathLabel, { color: t.textMuted }]} numberOfLines={1}>{currentPath}</Text>
@@ -779,7 +842,14 @@ export default function FileScreen() {
         keyExtractor={(item, index) => `${item.path}-${index}`}
         renderItem={viewMode === 'list' ? renderListItem : renderGridItem}
         columnWrapperStyle={viewMode === 'grid' ? styles.gridRow : undefined}
-        ListEmptyComponent={!loading ? <View style={styles.center}><Text style={[styles.emptySub, { color: t.textMuted }]}>空文件夹</Text></View> : null}
+        ListEmptyComponent={!loading ? (
+          <View style={styles.center}>
+            <Text style={[styles.emptySub, { color: t.textMuted }]}>空文件夹</Text>
+            {fileBackend === 'fbq' && !error && fbq.lastListSummary() ? (
+              <Text selectable style={[styles.emptyDebug, { color: t.textMuted }]}>{fbq.lastListSummary()}</Text>
+            ) : null}
+          </View>
+        ) : null}
       />
 
       {showBottomBar && (
@@ -811,12 +881,12 @@ export default function FileScreen() {
                 <Text style={[styles.actionText, { color: t.text }]}>下载</Text>
               </TouchableOpacity>
             )}
-            {actionItem && actionItem.isDirectory && fileBackend === 'filebrowser' && (
-              <TouchableOpacity style={styles.actionButton} onPress={() => { if (!storageAccess) { showPermissionDialog(); return }; const item = actionItem; closeActionSheet(); const url = `${buildUrl(selectedServer!.protocol, selectedServer!.host, selectedServer!.port)}/api/raw/${encodeRemotePath(item.path)}?algo=zip`; doDownload(url, `${item.name}.zip`) }}>
+            {actionItem && actionItem.isDirectory && supportsFbFeatures && (
+              <TouchableOpacity style={styles.actionButton} onPress={() => { if (!storageAccess) { showPermissionDialog(); return }; const item = actionItem; closeActionSheet(); zipDownload([item.path], item.name) }}>
                 <Text style={[styles.actionText, { color: t.text }]}>打包下载</Text>
               </TouchableOpacity>
             )}
-            {actionItem && fileBackend === 'filebrowser' && (
+            {actionItem && supportsFbFeatures && (
               <TouchableOpacity style={styles.actionButton} onPress={() => { const item = actionItem; closeActionSheet(); setShareCreateItem(item); setShareCreatePassword(''); setShareCreateExpiry(0); }}>
                 <Text style={[styles.actionText, { color: t.text }]}>分享</Text>
               </TouchableOpacity>
@@ -871,7 +941,7 @@ export default function FileScreen() {
         sort={fileSort}
         listFolders={async (path: string) => {
           if (!selectedServer || !token) return { ok: false, error: '未连接服务器' }
-          const r = await fmListDir(selectedServer, token, path, fileBackend, webdavServer)
+          const r = await fmListDir(selectedServer, token, path, fileBackend, webdavServer, fbqServer)
           if (!r.ok) return { ok: false, error: r.error }
           const folders: FolderEntry[] = (r.files ?? [])
             .filter((f) => f.isDirectory)
@@ -881,7 +951,7 @@ export default function FileScreen() {
         createFolder={async (parentPath: string, name: string) => {
           if (!selectedServer || !token) return { ok: false, error: '未连接服务器' }
           const full = parentPath.endsWith('/') ? `${parentPath}${name}` : `${parentPath}/${name}`
-          return await fmMkdir(selectedServer, token, full, fileBackend, webdavServer)
+          return await fmMkdir(selectedServer, token, full, fileBackend, webdavServer, fbqServer)
         }}
         onConfirm={submitPicker}
         onClose={closePicker}
@@ -947,7 +1017,7 @@ export default function FileScreen() {
               data={shares}
               keyExtractor={(item: ShareInfo) => item.hash}
               renderItem={({ item }) => {
-                const link = `${buildUrl(selectedServer!.protocol, selectedServer!.host, selectedServer!.port)}/share/${item.hash}`
+                const link = getShareLink(selectedServer!, item.hash, fileBackend, fbqServer)
                 return (
                   <View style={[styles.shareItem, { borderBottomColor: t.border }]}>
                     <Text style={[styles.shareItemPath, { color: t.text }]} numberOfLines={1}>{item.path}</Text>
@@ -963,7 +1033,7 @@ export default function FileScreen() {
                         <Text style={[styles.shareItemBtnText, { color: t.primary }]}>复制链接</Text>
                       </TouchableOpacity>
                       <TouchableOpacity style={[styles.shareItemBtn, { borderColor: t.danger }]} onPress={async () => {
-                        const result = await deleteShare(selectedServer!, token!, item.hash)
+                        const result = await fmDeleteShare(selectedServer!, token!, item.hash, fileBackend, fbqServer)
                         if (result.ok) loadShares()
                         else Alert.alert('删除失败', result.error)
                       }}>
@@ -1027,8 +1097,8 @@ export default function FileScreen() {
                     <Text style={[styles.detailsValue, { color: t.text }]}>{detailsInfo.resolution.width} × {detailsInfo.resolution.height}</Text>
                   </View>
                 )}
-                {!detailsInfo.isDir && fileBackend === 'filebrowser' && (
-                  <DetailsChecksums server={selectedServer!} token={token!} path={detailsInfo.path} />
+                {!detailsInfo.isDir && supportsFbFeatures && (
+                  <DetailsChecksums server={selectedServer!} token={token!} path={detailsInfo.path} backend={fileBackend} fbqServer={fbqServer} />
                 )}
               </View>
               </ScrollView>
@@ -1198,6 +1268,7 @@ export default function FileScreen() {
         token={token!}
         backend={fileBackend}
         webdavServer={webdavServer}
+        fbqServer={fbqServer}
         onClose={() => setPreviewFile(null)}
         onRefresh={() => loadDir(currentPath)}
       />
@@ -1261,7 +1332,7 @@ function formatDateTime(dateStr: string): string {
   } catch { return dateStr }
 }
 
-function DetailsChecksums({ server, token, path }: { server: ServerConfig; token: string; path: string }) {
+function DetailsChecksums({ server, token, path, backend, fbqServer }: { server: ServerConfig; token: string; path: string; backend: FileBackend; fbqServer?: FBQConfig | null }) {
   const t = useTheme()
   const [hashes, setHashes] = useState<Record<string, string>>({})
   const [loadingAlgo, setLoadingAlgo] = useState<string | null>(null)
@@ -1272,9 +1343,9 @@ function DetailsChecksums({ server, token, path }: { server: ServerConfig; token
     const key = algo.toLowerCase()
     if (hashes[key]) return
     setLoadingAlgo(key)
-    const result = await getFileChecksum(server, token, path, key)
+    const result = await fmGetChecksum(server, token, path, key as 'md5' | 'sha1' | 'sha256' | 'sha512', backend, fbqServer)
     if (result.ok) {
-      setHashes((prev) => ({ ...prev, [key]: result.data }))
+      setHashes((prev) => ({ ...prev, [key]: result.hash ?? '' }))
     }
     setLoadingAlgo(null)
   }
@@ -1370,9 +1441,13 @@ const styles = StyleSheet.create({
   container: { flex: 1 }, withServiceBar: { paddingTop: 96 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   emptyIcon: { fontSize: 40, marginBottom: 12 }, emptyTitle: { fontSize: 16, fontWeight: '600' }, emptySub: { fontSize: 13, textAlign: 'center', marginTop: 4 },
+  // fbq 空目录时把「问了哪个源、服务端怎么答」显示出来，便于核对存储源与路径
+  emptyDebug: { fontSize: 11, marginTop: 14, paddingHorizontal: 18, textAlign: 'left', opacity: 0.8 },
   header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { flex: 1, minWidth: 0, alignItems: 'center' }, headerTitleText: { fontSize: 17, fontWeight: '700' },
   searchBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, gap: 4 }, searchInput: { flex: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1 }, searchAction: { minWidth: 56, paddingHorizontal: 6, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' }, searchActionText: { fontSize: 14, fontWeight: '600' },
   pathRow: { paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth }, pathLabel: { fontSize: 12 },
+  // fbq 多存储源切换器
+  sourceRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth }, sourceLabel: { fontSize: 12, flexShrink: 0 }, sourceChips: { gap: 6 }, sourceChip: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, maxWidth: 160 }, sourceChipText: { fontSize: 12 },
   toolbar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 4, gap: 6, borderBottomWidth: StyleSheet.hairlineWidth }, toolbarSpacer: { flex: 1, minWidth: 0 }, toolbarButton: { minWidth: 56, minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 6, flexShrink: 0 }, toolbarAction: { fontSize: 14, fontWeight: '600' }, iconButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, toolbarIcon: { fontSize: 22, fontWeight: '500' },
   sortButton: { flexDirection: 'row', alignItems: 'center', borderWidth: StyleSheet.hairlineWidth, borderRadius: 6, paddingHorizontal: 10, height: 34 }, sortButtonText: { fontSize: 13, fontWeight: '500' },
   spinnerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center', zIndex: 10 }, errorText: { fontSize: 13, textAlign: 'center', padding: 10 },
