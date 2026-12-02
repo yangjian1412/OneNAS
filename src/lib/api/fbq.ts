@@ -290,6 +290,7 @@ function mapItem(raw: RawItem, parent: string): FileItem {
     size: raw.size ?? 0,
     modified: raw.modified ?? '',
     viewToken: raw.viewToken,
+    hasPreview: raw.hasPreview,
   }
 }
 
@@ -507,22 +508,38 @@ export function streamUrl(cfg: FBQConfig, path: string, viewToken: string, token
   return withAuthParam(url, token)
 }
 
+// 播放前先探一次（只取前 1KB）：把「这个 URL 服务端不给」和「设备播放器放不了这个编码」分开。
+// 前者可以提前换下载直链，后者只能提示用户换播放器或转码。
+// /media/stream 与 /resources/download 都接受 Range，成功是 206（个别反代会给 200）。
+export async function probeMedia(url: string, token: string): Promise<{ ok: boolean; status: number }> {
+  try {
+    const res = await fetchTimeout(url, { headers: { ...authHeader(token), Range: 'bytes=0-1023' } })
+    return { ok: res.status === 206 || res.status === 200, status: res.status }
+  } catch {
+    return { ok: false, status: 0 }
+  }
+}
+
 interface ViewTokenResponse {
   viewToken?: string
   expiresAt?: number
 }
 
 // viewToken 是按存储源发放的（ValidateViewGrant 只校验 source），所以按源缓存。
-// 列表接口一般会顺带给每个文件带 viewToken；没有时（例如从搜索结果进入播放）申请一个。
+// 列表接口会顺带给每个文件带 viewToken，但它有有效期（ViewGrants TTL），直接拿来用会因为
+// 停留太久过期而 403；这里总是走一次 view-token 接口（服务端 refreshViewGrant 会复用并续期）。
 const viewTokenCache = new Map<string, { token: string; expiresAt: number }>()
 
 export async function ensureViewToken(cfg: FBQConfig, existing?: string, source = activeSource(cfg)): Promise<string | null> {
   if (!supportsInlineView(cfg)) return null
-  if (existing) return existing
+  if (!source) return null
   const cached = viewTokenCache.get(source)
   if (cached && cached.expiresAt > Date.now() + 5000) return cached.token
   try {
-    const res = await requestJson<ViewTokenResponse>(cfg, 'resources/view-token', { source }, { method: 'POST' })
+    const res = await requestJson<ViewTokenResponse>(cfg, 'resources/view-token', {
+      source,
+      ...(existing ? { viewToken: existing } : {}),
+    }, { method: 'POST' })
     const token = res?.viewToken
     if (!token) return null
     const expiresAt = res?.expiresAt ? res.expiresAt * 1000 : Date.now() + 15 * 60 * 1000
@@ -531,6 +548,14 @@ export async function ensureViewToken(cfg: FBQConfig, existing?: string, source 
   } catch {
     return null
   }
+}
+
+// 服务端预览图（图片缩略 / 视频首帧 / Office 与文档的服务端渲染首页）。
+// size: small(256) | large(640) | xlarge(1024)，其它值服务端按 small 处理；
+// 文档（docx/pptx/xlsx/pdf…）由服务端 mupdf 渲染成 JPEG，服务端没有 mupdf 时 hasPreview=false、请求返回 400。
+// 需要带认证，调用方用 fetch + header 取字节（和图片预览同一套），所以这里不加 ?auth=。
+export function previewUrl(cfg: FBQConfig, path: string, size: 'small' | 'large' | 'xlarge' = 'xlarge', source = activeSource(cfg)): string {
+  return apiUrl(cfg, 'resources/preview', { path, source, size })
 }
 
 interface RawSubtitleTrack {

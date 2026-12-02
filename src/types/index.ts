@@ -118,6 +118,8 @@ export interface FileItem {
   modified: string
   // 仅 fbq（FileBrowser Quantum）会带：内联播放（/media/stream、转码）需要的凭证
   viewToken?: string
+  // 仅 fbq 会带：服务端能不能给出这个文件的预览（图片缩略 / 文档渲染首页），来自 hasPreview 字段
+  hasPreview?: boolean
 }
 
 export interface Container {
