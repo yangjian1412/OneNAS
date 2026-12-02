@@ -200,10 +200,12 @@ FileBrowser 已归档，**fbq（FileBrowser Quantum）是它的活跃分支**，
 - **重要限制**：配了长期 API Token 时 fbq 不给 `viewToken`（`requireWebSessionForViewToken` 只认网页会话型 token），于是 `/media/stream`、转码都不可用 → 音视频自动降级到 `resources/download` 直链（`supportsInlineView()` 判断）。
 - **列表响应结构**：`{type:'directory',source,path,folders[],files[],viewToken}`，条目用 `type:'directory'` 判断目录（不是 `isDir`），目录 path 带尾斜杠，根目录拼法不同 → `mapItem()`/`joinPath()` 统一归一化成 `/a/b/c` 形式，与其它后端一致。
 - **分发层的字段名要显式映射**：`fbq.listFiles` / `fbq.getFileChecksum` 返回的是 `data`，而 `fileManager.listDir` / `fileManager.getFileChecksum` 对上暴露的键是 `files` / `hash`。必须手写映射 —— TS **不会**报错（非字面量返回值的多余字段是合法的结构兼容），出问题的表现是「请求 200、条目 N 条，页面却是空的」这种静默 bug，靠类型检查抓不出来。
-- **内联播放**：`GET /api/media/stream?source=&file=&viewToken=`（Range 友好）。`viewToken` 来自 listing，或 `POST /api/resources/view-token?source=`（**按源**发放，按源缓存 + 到期前复用）。
+- **内联播放**：`GET /api/media/stream?source=&file=&viewToken=`（**必须带 Range**，不带 Range 直接 416）。`viewToken` 按存储源发放且有 TTL（`refreshViewGrant`），列表里带的那个放久了会过期 → 播放前总是 `POST /api/resources/view-token?source=` 取一次（服务端会复用并续期），客户端按源缓存到过期前。
+- **播放前先探一次**（`fbq.probeMedia`，`Range: bytes=0-1023`）：内联流不通（403/404）就换 `resources/download` 直链，剩下的失败只可能是设备播放器不支持该编码。播放器 `statusChange → error` 时把原因显示出来，工具条上给「系统播放器」（下载后 `ACTION_VIEW`）和「转码播放」两条出路；音频同理（expo-audio 没有错误事件，所以入口常驻）。
+- **文档预览走服务端渲染**（与 fbq 网页端一致）：`GET /api/resources/preview?path=&source=&size=xlarge`（small 256 / large 640 / xlarge 1024，其它值按 small），mupdf 只渲染**首页**成 JPEG。能不能渲染看列表里的 `hasPreview`（`setFilePreviewFlags`：服务端没编译 mupdf → `HasDocConvertableExtension` 为 false → `hasPreview:false`），所以 `FileItem.hasPreview` 要带上来；false 时直接落到系统应用并说明原因。页面图只有 1024px，RN `Image` 里读不清文字，所以用 `react-native-webview` 显示 base64 图片，缩放/拖动交给系统手势。PDF 默认仍用系统应用（多页更完整），但提供「服务端预览」切换。
 - **服务端转码（仅 v2.2+）**：`POST /api/media/transcode/sessions` → `GET /media/transcode/sessions/{id}/index.m3u8` → 客户端把清单里的分段/`EXT-X-MAP` URI 改写成绝对 URL 并补 `?auth=` → 写到 cache 目录当本地 m3u8 播放（Media3 能播本地清单 + 远程分段），播放期间按服务端给的间隔 `PATCH .../heartbeat`，退出时 `DELETE` 会话。**能力探测**：`GET /media/transcode/sessions` 非 404 才显示「转码播放」按钮（v2.1.x 没有这套路由）。
 - **字幕**：`GET /api/media/metadata`（字幕轨列表，内嵌 + 外挂都列出来）+ `GET /api/media/subtitles?path=&name=&embedded=true`（文本）。**expo-video 不支持外挂字幕文件**，所以自己解析 SRT/VTT（`src/lib/subtitles.ts`）并叠加渲染，用 `player.timeUpdateEventInterval` + `timeUpdate` 事件同步时间，不 patch expo-video。
-- **本期不做**：列表缩略图（`/api/resources/preview`，用户明确不要）。搜索 `GET /api/tools/search?query=&sources=csv` 无流式接口 → `fmSearchStream` 签名不变，内部一次取完再喂 `onItem`。
+- **本期不做**：列表缩略图（`/api/resources/preview` 只用于文档预览，不在列表里显示）。搜索 `GET /api/tools/search?query=&sources=csv` 无流式接口 → `fmSearchStream` 签名不变，内部一次取完再喂 `onItem`。
 - 参考源码在 `ref-src/filebrowser-quantum-src/`（`.gitignore` 已忽略），路由权威来源 `backend/internal/web/httpRouter.go`。
 
 ## Service page conventions (drawer + screen + store)

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { View, Text, ScrollView, TextInput, TouchableOpacity, ActivityIndicator, Modal, Alert, Platform, StatusBar, StyleSheet, Image, Pressable, PanResponder, KeyboardAvoidingView } from 'react-native'
+import { WebView } from 'react-native-webview'
 import * as FileSystem from 'expo-file-system/legacy'
 import { startActivityAsync } from 'expo-intent-launcher'
 import { VideoView, useVideoPlayer } from 'expo-video'
@@ -64,6 +65,10 @@ interface FbqMedia {
   token: string
 }
 
+// 服务端（mupdf）能渲染成图片的文档格式，对应 fbq 的 iteminfo.MuPdfConvertable。
+// 服务端没有编译 mupdf 时列表里的 hasPreview 为 false，这时只能落到系统应用。
+const SERVER_DOC_EXT = ['docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt', 'wps', 'pdf', 'epub', 'mobi', 'xps', 'hwp', 'hwpx', 'fb2', 'cbz']
+
 export default function FilePreviewModal({ visible, file, server, token, backend, webdavServer, fbqServer, onClose, onRefresh }: Props) {
   const t = useTheme()
   const insets = useSafeAreaInsets()
@@ -85,20 +90,48 @@ export default function FilePreviewModal({ visible, file, server, token, backend
     : null
   // fbq 的音视频走 /api/media/stream（Range 友好，能直接拖动进度）；拿不到内联凭证时退回下载直链
   const [mediaInfo, setMediaInfo] = useState<{ url: string; viewToken: string | null } | null>(null)
+  const [mediaNote, setMediaNote] = useState('')
+  // fbq 的 Office/文档默认走服务端渲染的预览图（/api/resources/preview），失败再落到系统应用
+  const fileExt = (file?.name ?? '').split('.').pop()?.toLowerCase() ?? ''
+  const docPreviewable = !!fbqMedia
+    && (category === 'system' || category === 'pdf')
+    && SERVER_DOC_EXT.includes(fileExt)
+    && file?.hasPreview !== false
+  const [docMode, setDocMode] = useState<'server' | 'system'>('system')
+  const [docNote, setDocNote] = useState('')
+  useEffect(() => {
+    setDocNote('')
+    // Office 类默认走服务端预览（与 fbq 网页端一致）；PDF 默认系统应用，多页阅读更完整
+    setDocMode(docPreviewable && category === 'system' ? 'server' : 'system')
+  }, [file?.path, docPreviewable, category])
   useEffect(() => {
     if (!visible || !file) { setMediaInfo(null); return }
     if (category !== 'video' && category !== 'audio') return
     if (!fbqMedia) { setMediaInfo({ url: rawUrl, viewToken: null }); return }
     let cancelled = false
     setMediaInfo(null)
+    setMediaNote('')
     ;(async () => {
       fbq.setConfig(fbqMedia.cfg)
-      if (!fbq.supportsInlineView(fbqMedia.cfg)) { if (!cancelled) setMediaInfo({ url: rawUrl, viewToken: null }); return }
+      if (!fbq.supportsInlineView(fbqMedia.cfg)) {
+        if (!cancelled) { setMediaNote('长期 API Token 模式服务端不发内联凭证，已用下载直链播放'); setMediaInfo({ url: rawUrl, viewToken: null }) }
+        return
+      }
       const viewToken = await fbq.ensureViewToken(fbqMedia.cfg, fbqMedia.item.viewToken)
       if (cancelled) return
-      setMediaInfo(viewToken
-        ? { url: fbq.streamUrl(fbqMedia.cfg, fbqMedia.item.path, viewToken, fbqMedia.token), viewToken }
-        : { url: rawUrl, viewToken: null })
+      if (viewToken) {
+        const stream = fbq.streamUrl(fbqMedia.cfg, fbqMedia.item.path, viewToken, fbqMedia.token)
+        // 先探一次再交给播放器：服务端不给这个流（403/404）时换下载直链，
+        // 剩下的失败只可能是设备播放器不支持这个编码
+        const probe = await fbq.probeMedia(stream, fbqMedia.token)
+        if (!cancelled) {
+          if (probe.ok) { setMediaInfo({ url: stream, viewToken }); return }
+          setMediaNote(`内联流不可用（HTTP ${probe.status}），已改用下载直链`)
+        }
+      } else if (!cancelled) {
+        setMediaNote('未取到内联凭证，已改用下载直链')
+      }
+      setMediaInfo({ url: rawUrl, viewToken: null })
     })()
     return () => { cancelled = true }
   }, [visible, file?.path, category, backend, rawUrl, fbqServer?.url, token])
@@ -250,7 +283,16 @@ export default function FilePreviewModal({ visible, file, server, token, backend
               <Text style={{ color: t.textMuted, marginTop: 10, fontSize: 13 }}>正在准备播放…</Text>
             </View>
           ) : (
-            <VideoViewer url={mediaInfo?.url || rawUrl} headers={authHeaders} fbqMedia={fbqMedia} viewToken={mediaInfo?.viewToken ?? null} />
+            <VideoViewer
+              url={mediaInfo?.url || rawUrl}
+              headers={authHeaders}
+              fbqMedia={fbqMedia}
+              viewToken={mediaInfo?.viewToken ?? null}
+              fallbackUrl={mediaInfo && mediaInfo.url !== rawUrl ? rawUrl : null}
+              rawUrl={fbqMedia ? rawUrl : undefined}
+              fileName={file.name}
+              note={mediaNote}
+            />
           )
         ) : category === 'audio' ? (
           fbqMedia && !mediaInfo ? (
@@ -258,21 +300,55 @@ export default function FilePreviewModal({ visible, file, server, token, backend
               <ActivityIndicator size="large" color={t.primary} />
             </View>
           ) : (
-            <AudioPlayer url={mediaInfo?.url || rawUrl} headers={authHeaders} fileName={file.name} filePath={file.path} />
+            <AudioPlayer
+              url={mediaInfo?.url || rawUrl}
+              headers={authHeaders}
+              fileName={file.name}
+              filePath={file.path}
+              rawUrl={fbqMedia ? rawUrl : undefined}
+              note={mediaNote}
+            />
           )
         ) : category === 'html' && !editing ? (
           <HtmlSourceView url={rawUrl} headers={authHeaders} />
         ) : category === 'pdf' || category === 'system' ? (
-          file.size > 20 * 1024 * 1024 ? (
-            <View style={styles.center}>
-              <Icon name="filePdf" size={64} color="#999" />
-              <Text style={{ color: '#999', marginTop: 12, fontSize: 14, textAlign: 'center', paddingHorizontal: 32 }}>
-                文件较大 ({formatBytes(file.size)})，请下载后在手机内打开
-              </Text>
-            </View>
-          ) : (
-            <SystemViewer url={rawUrl} headers={authHeaders} fileName={file.name} onOpened={handleClose} />
-          )
+          <>
+            {fbqMedia && (docPreviewable || docNote) ? (
+              <View style={styles.docSwitch}>
+                {docPreviewable ? (
+                  <TouchableOpacity
+                    style={[styles.docSwitchBtn, { borderColor: t.border }, docMode === 'server' && { backgroundColor: t.primary, borderColor: t.primary }]}
+                    onPress={() => setDocMode('server')}
+                  >
+                    <Text style={[styles.docSwitchText, { color: docMode === 'server' ? '#fff' : t.textSecondary }]}>服务端预览</Text>
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity
+                  style={[styles.docSwitchBtn, { borderColor: t.border }, docMode === 'system' && { backgroundColor: t.primary, borderColor: t.primary }]}
+                  onPress={() => setDocMode('system')}
+                >
+                  <Text style={[styles.docSwitchText, { color: docMode === 'system' ? '#fff' : t.textSecondary }]}>用系统应用打开</Text>
+                </TouchableOpacity>
+                {docNote ? <Text style={[styles.docNote, { color: t.textMuted }]} numberOfLines={2}>{docNote}</Text> : null}
+              </View>
+            ) : null}
+            {fbqMedia && docPreviewable && docMode === 'server' ? (
+              <DocPreviewViewer
+                url={fbq.previewUrl(fbqMedia.cfg, file.path)}
+                headers={authHeaders}
+                onFallback={(reason) => { setDocNote(`服务端预览不可用（${reason}）`); setDocMode('system') }}
+              />
+            ) : file.size > 20 * 1024 * 1024 ? (
+              <View style={styles.center}>
+                <Icon name="filePdf" size={64} color="#999" />
+                <Text style={{ color: '#999', marginTop: 12, fontSize: 14, textAlign: 'center', paddingHorizontal: 32 }}>
+                  文件较大 ({formatBytes(file.size)})，请下载后在手机内打开
+                </Text>
+              </View>
+            ) : (
+              <SystemViewer url={rawUrl} headers={authHeaders} fileName={file.name} onOpened={handleClose} />
+            )}
+          </>
         ) : editing ? (
           <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
             <TextInput
@@ -342,6 +418,66 @@ function ImageFromUrl({ url, headers, fileName }: { url: string; headers: Record
         <ActivityIndicator size="large" color="#666" />
       ) : null}
     </View>
+  )
+}
+
+// fbq 的 Office/文档预览：服务端（mupdf）把首页渲染成 JPEG（最长边 1024px）。
+// 这种页面图放进 RN Image 里文字读不清，所以交给 WebView 显示，缩放和拖动用系统手势。
+function DocPreviewViewer({ url, headers, onFallback }: {
+  url: string
+  headers: Record<string, string>
+  onFallback: (reason: string) => void
+}) {
+  const [html, setHtml] = useState('')
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setHtml('')
+    ;(async () => {
+      try {
+        const res = await fetch(url, { headers })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const blob = await res.blob()
+        const dataUri = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result))
+          reader.onerror = () => reject(new Error('图片数据读取失败'))
+          reader.readAsDataURL(blob)
+        })
+        if (cancelled) return
+        setHtml(`<!doctype html><html><head><meta charset="utf-8">`
+          + `<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=yes">`
+          + `<style>html,body{margin:0;padding:0;background:#111}`
+          + `img{display:block;width:100%;height:auto}</style></head>`
+          + `<body><img src="${dataUri}" alt=""></body></html>`)
+        setLoading(false)
+      } catch (e: any) {
+        if (cancelled) return
+        setLoading(false)
+        onFallback(e?.message ?? '请求失败')
+      }
+    })()
+    return () => { cancelled = true }
+  }, [url, JSON.stringify(headers)])
+
+  if (loading) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator size="large" color="#666" />
+        <Text style={{ color: '#999', marginTop: 12, fontSize: 13 }}>服务端正在渲染文档…</Text>
+      </View>
+    )
+  }
+  return (
+    <WebView
+      source={{ html }}
+      originWhitelist={['*']}
+      javaScriptEnabled={false}
+      overScrollMode="never"
+      style={{ flex: 1, backgroundColor: '#111' }}
+    />
   )
 }
 
@@ -431,13 +567,24 @@ function HtmlSourceView({ url, headers }: { url: string; headers: Record<string,
 
 // fbq 视频：字幕轨来自服务端（内嵌 + 外挂都能抽），转码会话只有 v2.2+ 有。
 // expo-video 不支持外挂字幕文件，所以这里解析 SRT/VTT 自己渲染一层。
-function VideoViewer({ url, headers, fbqMedia, viewToken }: {
+function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, fileName, note }: {
   url: string
   headers: Record<string, string>
   fbqMedia?: FbqMedia | null
   viewToken?: string | null
+  // 内联流（/media/stream）失败时改用它：download 端点对 Range 更宽松，也不依赖 viewToken
+  fallbackUrl?: string | null
+  // 交给系统播放器（下载后 ACTION_VIEW）：设备播放器放不了的编码走这条路
+  rawUrl?: string
+  fileName?: string
+  // 播放地址是怎么来的（内联流 / 下载直链），失败时用户能看到原因
+  note?: string
 }) {
   const player = useVideoPlayer({ uri: url, headers })
+  const [playError, setPlayError] = useState('')
+  const [playNote, setPlayNote] = useState('')
+  const [openSystem, setOpenSystem] = useState(false)
+  const triedFallbackRef = useRef(false)
   const [tracks, setTracks] = useState<Array<{ name: string; language: string; title: string; embedded: boolean }>>([])
   const [trackIndex, setTrackIndex] = useState(-1)
   const [subtitle, setSubtitle] = useState('')
@@ -449,6 +596,24 @@ function VideoViewer({ url, headers, fbqMedia, viewToken }: {
 
   const cfgUrl = fbqMedia?.cfg?.url
   const itemPath = fbqMedia?.item?.path
+
+  // 播放失败要能看见原因；内联流失败时自动降级到下载直链再试一次
+  //（/media/stream 要求请求必须带 Range，且 viewToken 可能已过期，这两种情况都会直接报错）
+  useEffect(() => {
+    const sub = (player as any).addListener?.('statusChange', (payload: any) => {
+      if (payload?.status === 'readyToPlay') { setPlayError(''); return }
+      if (payload?.status !== 'error') return
+      const message = String(payload?.error?.message ?? '播放器无法载入该文件（格式或编码不支持）')
+      if (!triedFallbackRef.current && fallbackUrl && fallbackUrl !== url) {
+        triedFallbackRef.current = true
+        setPlayNote('内联流不可用，已改用下载直链播放')
+        try { player.replace({ uri: fallbackUrl, headers }) } catch { setPlayError(message) }
+        return
+      }
+      setPlayError(message)
+    })
+    return () => sub?.remove?.()
+  }, [player, url, fallbackUrl, headers])
 
   useEffect(() => {
     if (!fbqMedia || !itemPath) return
@@ -548,6 +713,9 @@ function VideoViewer({ url, headers, fbqMedia, viewToken }: {
     ? '字幕 关'
     : `字幕 ${tracks[trackIndex]?.title || tracks[trackIndex]?.language || tracks[trackIndex]?.name || '开'}`
 
+  if (openSystem && rawUrl && fileName) {
+    return <SystemViewer url={rawUrl} headers={headers} fileName={fileName} onOpened={() => {}} />
+  }
   return (
     <View style={styles.mediaContainer}>
       <View style={styles.mediaPlayer}>
@@ -562,8 +730,16 @@ function VideoViewer({ url, headers, fbqMedia, viewToken }: {
             <Text style={styles.subtitleText}>{subtitle}</Text>
           </View>
         ) : null}
+        {playError ? (
+          <View style={styles.playErrorBox}>
+            <Text selectable style={styles.playErrorText}>{`播放失败：${playError}`}</Text>
+            <Text style={styles.playErrorHint}>
+              {transcodeSupported ? '可以点下面的「转码播放」让服务端转成通用格式' : '可以点下面的「系统播放器」换个播放器打开'}
+            </Text>
+          </View>
+        ) : null}
       </View>
-      {(tracks.length > 0 || transcodeSupported) && (
+      {(tracks.length > 0 || transcodeSupported || playNote || playError || rawUrl) && (
         <View style={styles.mediaToolbar}>
           {tracks.length > 0 ? (
             <TouchableOpacity style={styles.mediaToolButton} onPress={cycleSubtitle}>
@@ -575,16 +751,32 @@ function VideoViewer({ url, headers, fbqMedia, viewToken }: {
               <Text style={styles.mediaToolText}>{transcodeBusy ? '转码中…' : transcode ? '关闭转码' : '转码播放'}</Text>
             </TouchableOpacity>
           ) : null}
+          {rawUrl ? (
+            <TouchableOpacity style={styles.mediaToolButton} onPress={() => setOpenSystem(true)}>
+              <Text style={styles.mediaToolText}>系统播放器</Text>
+            </TouchableOpacity>
+          ) : null}
           {transcodeNote ? <Text style={styles.mediaToolNote} numberOfLines={1}>{transcodeNote}</Text> : null}
+          {!transcodeNote && (playNote || note) ? <Text style={styles.mediaToolNote} numberOfLines={1}>{playNote || note}</Text> : null}
         </View>
       )}
     </View>
   )
 }
 
-function AudioPlayer({ url, headers, fileName, filePath }: { url: string; headers: Record<string, string>; fileName?: string; filePath?: string }) {
+function AudioPlayer({ url, headers, fileName, filePath, rawUrl, note }: {
+  url: string
+  headers: Record<string, string>
+  fileName?: string
+  filePath?: string
+  // 设备播放器放不了这个编码时，交给系统播放器（下载后 ACTION_VIEW）
+  rawUrl?: string
+  // 播放地址来源说明（内联流不可用时换成下载直链）
+  note?: string
+}) {
   const t = useTheme()
   const player = useAudioPlayer({ uri: url, headers })
+  const [openSystem, setOpenSystem] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [progress, setProgress] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -684,6 +876,9 @@ function AudioPlayer({ url, headers, fileName, filePath }: { url: string; header
     })
   ).current
 
+  if (openSystem && rawUrl && fileName) {
+    return <SystemViewer url={rawUrl} headers={headers} fileName={fileName} onOpened={() => {}} />
+  }
   return (
     <View style={styles.audioContainer}>
       <Pressable onPress={togglePlay} style={[styles.audioPlayBtn, { backgroundColor: t.primary }]}>
@@ -708,6 +903,12 @@ function AudioPlayer({ url, headers, fileName, filePath }: { url: string; header
       <Text style={[styles.audioTime, { color: t.text }]}>
         {formatTime(currentTime)} / {formatTime(duration)}
       </Text>
+      {note ? <Text style={[styles.audioNote, { color: t.textMuted }]} numberOfLines={2}>{note}</Text> : null}
+      {rawUrl && fileName ? (
+        <TouchableOpacity style={[styles.audioAltBtn, { borderColor: t.border }]} onPress={() => setOpenSystem(true)}>
+          <Text style={[styles.audioAltText, { color: t.textSecondary }]}>用系统播放器打开</Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   )
 }
@@ -740,6 +941,15 @@ const styles = StyleSheet.create({
   mediaToolButton: { borderWidth: 1, borderColor: '#444', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 },
   mediaToolText: { color: '#ddd', fontSize: 13 },
   mediaToolNote: { color: '#888', fontSize: 12, flex: 1 },
+  // fbq 文档预览的模式切换（服务端渲染 vs 系统应用），以及降级说明
+  docSwitch: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingVertical: 6, flexWrap: 'wrap' },
+  docSwitchBtn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 },
+  docSwitchText: { fontSize: 13 },
+  docNote: { fontSize: 12, flexBasis: '100%' },
+  // 播放失败时把原因显示出来，并给出下一步可做的事
+  playErrorBox: { position: 'absolute', left: 18, right: 18, top: 18, backgroundColor: 'rgba(0,0,0,0.72)', borderRadius: 10, padding: 12, gap: 6 },
+  playErrorText: { color: '#ffb4b4', fontSize: 13, lineHeight: 19 },
+  playErrorHint: { color: '#999', fontSize: 12, lineHeight: 18 },
   audioContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 32 },
   audioPlayBtn: { width: 80, height: 80, borderRadius: 40, justifyContent: 'center', alignItems: 'center', marginVertical: 24 },
   
@@ -749,4 +959,8 @@ const styles = StyleSheet.create({
   audioProgressWrap: { width: '100%', paddingVertical: 12, marginTop: 4 },
   audioProgressTrack: { height: 4, backgroundColor: '#333', borderRadius: 2, justifyContent: 'center' },
   audioThumb: { width: 14, height: 14, borderRadius: 7, position: 'absolute', marginLeft: -7, top: -5 },
+  // 音频播放地址来源说明 + 换系统播放器的入口（编码不支持时至少能把文件交给别的播放器）
+  audioNote: { marginTop: 14, fontSize: 12, textAlign: 'center' },
+  audioAltBtn: { marginTop: 16, borderWidth: 1, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8 },
+  audioAltText: { fontSize: 13 },
 })
