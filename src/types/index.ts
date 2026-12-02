@@ -36,8 +36,8 @@ export interface ServerConfig {
   apiKey?: string
 }
 
-// 文件管理后端：filebrowser（FileBrowser API）或 webdav（WebDAV 协议）
-export type FileBackend = 'filebrowser' | 'webdav'
+// 文件管理后端：filebrowser（FileBrowser API）、webdav（WebDAV 协议）或 fbq（FileBrowser Quantum API）
+export type FileBackend = 'filebrowser' | 'webdav' | 'fbq'
 
 // WebDAV 独立配置（与 FileBrowser 配置并列，不共享字段）
 export interface WebDavConfig {
@@ -46,6 +46,17 @@ export interface WebDavConfig {
   url: string         // e.g. https://host:port/dav
   username: string
   password: string
+}
+
+// FileBrowser Quantum 独立配置（原 FileBrowser 已归档，fbq 是其活跃分支，API 形态不兼容）
+export interface FBQConfig {
+  id: string
+  name: string
+  url: string           // e.g. https://nas-host:8385（含 http.baseURL 前缀时一并写在这里）
+  username: string
+  password: string
+  apiToken?: string     // 可选：长期 API Token（fbq 网页端 API Tokens 创建）。填了优先用它
+  source?: string       // 可选：固定使用某个存储源；不填则自动选，多源时文件页顶栏可切换
 }
 
 // NAS 管理后端：unraid（GraphQL docker mutations）或 portainer（Portainer REST API）
@@ -105,6 +116,8 @@ export interface FileItem {
   isDirectory: boolean
   size: number
   modified: string
+  // 仅 fbq（FileBrowser Quantum）会带：内联播放（/media/stream、转码）需要的凭证
+  viewToken?: string
 }
 
 export interface Container {

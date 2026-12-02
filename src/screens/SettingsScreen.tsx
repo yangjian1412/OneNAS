@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useIsFocused } from '@react-navigation/native'
 import { NestableScrollContainer, NestableDraggableFlatList, RenderItemParams } from 'react-native-draggable-flatlist'
 import { useAppStore } from '@/stores/appStore'
-import { ServerConfig, ServiceConfig, ServiceType, WebDavConfig, NasManagementBackend, PortainerConfig } from '@/types'
+import { ServerConfig, ServiceConfig, ServiceType, WebDavConfig, FBQConfig, FileBackend, NasManagementBackend, PortainerConfig } from '@/types'
 import { generateId } from '@/lib/crypto'
 import { SERVICE_TYPE_LABELS, SERVICE_TYPE_ICONS } from '@/lib/constants'
 import { useTheme } from '@/lib/theme'
@@ -77,6 +77,7 @@ export default function SettingsScreen() {
   const [modalServer, setModalServer] = useState<ServerConfig | null>(null)
   const [modalService, setModalService] = useState<ServiceConfig | null>(null)
   const [webdavModalVisible, setWebDavModalVisible] = useState(false)
+  const [fbqModalVisible, setFBQModalVisible] = useState(false)
   const [portainerModalVisible, setPortainerModalVisible] = useState(false)
   const [tagPickerSlot, setTagPickerSlot] = useState<'tab2' | 'tab3' | null>(null)
   const [exportKeyOpen, setExportKeyOpen] = useState(false)
@@ -185,6 +186,24 @@ export default function SettingsScreen() {
   const setNasManagementBackend = useAppStore((s) => s.setNasManagementBackend)
   const portainerServer = useAppStore((s) => s.portainerServer)
   const setPortainerServer = useAppStore((s) => s.setPortainerServer)
+  const fbqServer = useAppStore((s) => s.fbqServer)
+  const setFBQServer = useAppStore((s) => s.setFBQServer)
+
+  // 文件管理三后端各自独立配置：FileBrowser 走 servers[]（type filebrowser），
+  // WebDAV / fbq 走 appStore 的独立配置，互不共享字段
+  const fileBackendConfigured =
+    fileBackend === 'webdav' ? !!webdavServer : fileBackend === 'fbq' ? !!fbqServer : !!fileServer
+  const fileBackendHint =
+    fileBackend === 'webdav'
+      ? (webdavServer ? '已配置' : '请配置 WebDAV 服务')
+      : fileBackend === 'fbq'
+        ? (fbqServer ? '已配置' : '请配置 FileBrowser Quantum 服务')
+        : (fileServer ? '已配置' : '请配置 FileBrowser 服务')
+  const openFileManagerConfig = () => {
+    if (fileBackend === 'webdav') setWebDavModalVisible(true)
+    else if (fileBackend === 'fbq') setFBQModalVisible(true)
+    else openServerModal('filebrowser')
+  }
 
   const openServerModal = (type: 'filebrowser' | 'unraid') => {
     setModalType(type)
@@ -318,23 +337,21 @@ export default function SettingsScreen() {
           <View style={styles.serviceInfo}>
             <Text style={[styles.serviceName, { color: t.text }]}>文件管理</Text>
             <View style={styles.fileBackendRow}>
-              {(['filebrowser', 'webdav'] as const).map((b) => (
-                <TouchableOpacity key={b} style={[styles.backendBtn, { borderColor: t.border },
+              {(['filebrowser', 'webdav', 'fbq'] as const).map((b) => (
+                <TouchableOpacity key={b} style={[styles.backendBtn, styles.backendBtnNarrow, { borderColor: t.border },
                   fileBackend === b && { backgroundColor: t.primary, borderColor: t.primary }]}
                   onPress={() => setFileBackend(b)}>
-                  <Text style={[styles.backendBtnText, { color: fileBackend === b ? '#fff' : t.textSecondary }]}>
-                    {b === 'filebrowser' ? 'FileBrowser' : 'WebDAV'}
+                  <Text style={[styles.backendBtnText, styles.backendBtnTextNarrow, { color: fileBackend === b ? '#fff' : t.textSecondary }]}>
+                    {FILE_BACKEND_LABELS[b]}
                   </Text>
                 </TouchableOpacity>
               ))}
             </View>
-            <Text style={[styles.serviceHint, { color: (fileBackend === 'webdav' ? webdavServer : fileServer) ? t.success : t.textMuted }]} numberOfLines={1}>
-              {fileBackend === 'webdav'
-                ? (webdavServer ? '已配置' : '请配置 WebDAV 服务')
-                : (fileServer ? '已配置' : '请配置 FileBrowser 服务')}
+            <Text style={[styles.serviceHint, { color: fileBackendConfigured ? t.success : t.textMuted }]} numberOfLines={1}>
+              {fileBackendHint}
             </Text>
           </View>
-          <TouchableOpacity style={[styles.configButton, { borderColor: t.border }]} onPress={() => fileBackend === 'webdav' ? setWebDavModalVisible(true) : openServerModal('filebrowser')}>
+          <TouchableOpacity style={[styles.configButton, { borderColor: t.border }]} onPress={openFileManagerConfig}>
             <Text style={[styles.configText, { color: t.primary }]}>配置</Text>
           </TouchableOpacity>
         </View>
@@ -552,6 +569,14 @@ export default function SettingsScreen() {
         onClear={() => { setWebDavServer(null); setWebDavModalVisible(false) }}
         t={t}
       />
+      <FBQConfigModal
+        visible={fbqModalVisible}
+        onClose={() => setFBQModalVisible(false)}
+        initial={fbqServer}
+        onSave={(cfg) => { setFBQServer(cfg); setFBQModalVisible(false) }}
+        onClear={() => { setFBQServer(null); setFBQModalVisible(false) }}
+        t={t}
+      />
       <PortainerConfigModal
         visible={portainerModalVisible}
         onClose={() => setPortainerModalVisible(false)}
@@ -600,6 +625,12 @@ export default function SettingsScreen() {
       </Animated.View>
     </View>
   )
+}
+
+const FILE_BACKEND_LABELS: Record<FileBackend, string> = {
+  filebrowser: 'FileBrowser',
+  webdav: 'WebDAV',
+  fbq: 'FBQ',
 }
 
 interface WebDavConfigModalProps {
@@ -678,6 +709,179 @@ function WebDavConfigModal({ visible, onClose, initial, onSave, onClear, t }: We
             <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>Password</Text>
             <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
               value={password} onChangeText={setPassword} secureTextEntry placeholder="Password" placeholderTextColor={t.textMuted} />
+          </ScrollView>
+
+          <View style={styles.sheetActions}>
+            {initial ? (
+              <TouchableOpacity onPress={onClear}>
+                <Text style={[styles.clearText, { color: '#c0392b' }]}>清除配置</Text>
+              </TouchableOpacity>
+            ) : <View />}
+            <View style={{ flexDirection: 'row', gap: 24 }}>
+              <TouchableOpacity onPress={onClose}>
+                <Text style={[styles.clearText, { color: t.textMuted }]}>取消</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={handleSave} disabled={saving}>
+                <Text style={[styles.clearText, { color: t.primary }]}>保存</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  )
+}
+
+interface FBQConfigModalProps {
+  visible: boolean
+  onClose: () => void
+  initial: FBQConfig | null
+  onSave: (cfg: FBQConfig) => void
+  onClear: () => void
+  t: any
+}
+
+// FileBrowser Quantum 配置：登录校验通过后列出存储源，可选固定某一个源（不固定则文件页自动选/顶栏切换）
+function FBQConfigModal({ visible, onClose, initial, onSave, onClear, t }: FBQConfigModalProps) {
+  const insets = useSafeAreaInsets()
+  const { sheetMaxHeight, contentMaxWidth } = useLayout()
+  const [name, setName] = useState('')
+  const [url, setUrl] = useState('')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [apiToken, setApiToken] = useState('')
+  const [source, setSource] = useState('')
+  const [sourceList, setSourceList] = useState<string[]>([])
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (visible) {
+      setName(initial?.name ?? 'FileBrowser Quantum')
+      setUrl(initial?.url ?? '')
+      setUsername(initial?.username ?? '')
+      setPassword(initial?.password ?? '')
+      setApiToken(initial?.apiToken ?? '')
+      setSource(initial?.source ?? '')
+      setSourceList([])
+      setTestResult(null)
+    }
+  }, [visible, initial])
+
+  const buildConfig = (): FBQConfig => ({
+    id: initial?.id ?? generateId(),
+    name: name.trim() || 'FileBrowser Quantum',
+    url: url.trim().replace(/\/+$/, ''),
+    username: username.trim(),
+    password,
+    apiToken: apiToken.trim() || undefined,
+    source: source.trim() || undefined,
+  })
+
+  const handleTest = async () => {
+    if (!url.trim()) {
+      Alert.alert('提示', '请输入 fbq 地址')
+      return
+    }
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const { probe } = await import('@/lib/api/fbq')
+      const res = await probe(buildConfig())
+      setSourceList(res.sources)
+      if (!res.ok) {
+        setTestResult({ ok: false, message: res.error ?? '连接失败' })
+      } else {
+        setTestResult({ ok: true, message: `连接成功，共 ${res.sources.length} 个存储源` })
+      }
+    } catch (e: any) {
+      setTestResult({ ok: false, message: e?.message ?? '连接失败' })
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const handleSave = () => {
+    if (!url.trim()) {
+      Alert.alert('提示', '请输入 fbq 地址')
+      return
+    }
+    if (!apiToken.trim() && !username.trim()) {
+      Alert.alert('提示', '请填写用户名密码，或填长期 API Token')
+      return
+    }
+    setSaving(true)
+    onSave(buildConfig())
+    setSaving(false)
+  }
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+      <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'flex-end' }}>
+        <View style={[styles.sheet, { backgroundColor: t.card, paddingBottom: insets.bottom + 16 }]}>
+          <View style={styles.sheetHeader}>
+            <View style={{ flex: 1 }}>
+              {/* 与 WebDAV/Portainer 弹窗一致：这里不用 styles.sheetTitle（该样式在本文件并不存在） */}
+              <Text style={{ fontSize: 17, fontWeight: '700', color: t.text }}>FBQ 配置</Text>
+              <Text style={[styles.sheetSubtitle, { color: t.textMuted }]}>FileBrowser Quantum，用于文件浏览</Text>
+            </View>
+            <TouchableOpacity onPress={onClose}>
+              <Text style={[styles.clearText, { color: t.primary }]}>关闭</Text>
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={{ maxHeight: Math.min(480, sheetMaxHeight - 120) }} contentContainerStyle={{ paddingBottom: 12 }}>
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>名称</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={name} onChangeText={setName} placeholder="FileBrowser Quantum" placeholderTextColor={t.textMuted} />
+
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>Server URL</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={url} onChangeText={setUrl} autoCapitalize="none" autoCorrect={false}
+              placeholder="https://nas-host:8385" placeholderTextColor={t.textMuted} />
+
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>Username</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={username} onChangeText={setUsername} autoCapitalize="none" placeholder="Username" placeholderTextColor={t.textMuted} />
+
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>Password</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={password} onChangeText={setPassword} secureTextEntry placeholder="Password" placeholderTextColor={t.textMuted} />
+
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>API Token（可选，填写后优先使用）</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={apiToken} onChangeText={setApiToken} autoCapitalize="none" autoCorrect={false}
+              placeholder="网页端 API Tokens 里创建" placeholderTextColor={t.textMuted} />
+
+            <Text style={[styles.fieldLabel, { color: t.textSecondary }]}>固定存储源（可选）</Text>
+            <TextInput style={[styles.input, { backgroundColor: t.inputBg, borderColor: t.border, color: t.text }]}
+              value={source} onChangeText={setSource} autoCapitalize="none" autoCorrect={false}
+              placeholder="留空则自动选择，多源时可在文件页切换" placeholderTextColor={t.textMuted} />
+
+            <TouchableOpacity style={[styles.testBtn, { borderColor: t.border }]} onPress={handleTest} disabled={testing}>
+              <Text style={[styles.testBtnText, { color: t.primary }]}>{testing ? '测试中…' : '测试连接'}</Text>
+            </TouchableOpacity>
+            {testResult ? (
+              <Text style={[styles.testResult, { color: testResult.ok ? t.success : '#c0392b' }]}>{testResult.message}</Text>
+            ) : null}
+            {sourceList.length > 0 ? (
+              <View style={styles.sourceRow}>
+                {sourceList.map((s) => (
+                  <TouchableOpacity key={s} style={[styles.sourceChip, {
+                    borderColor: source === s ? t.primary : t.border,
+                    backgroundColor: source === s ? t.primary : 'transparent',
+                  }]} onPress={() => setSource(source === s ? '' : s)}>
+                    <Text style={[styles.sourceChipText, { color: source === s ? '#fff' : t.textSecondary }]} numberOfLines={1}>{s}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            ) : null}
+            <Text style={[styles.ioHint, { color: t.textMuted }]}>
+              提示：使用长期 API Token 时 fbq 不允许签发内联播放凭证，视频/音频会走下载通道播放。
+            </Text>
           </ScrollView>
 
           <View style={styles.sheetActions}>
@@ -875,6 +1079,15 @@ const styles = StyleSheet.create({
   fileBackendRow: { flexDirection: 'row', gap: 6, marginTop: 6 },
   backendBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, flexShrink: 1 },
   backendBtnText: { fontSize: 12, fontWeight: '600', flexShrink: 1 },
+  // 文件管理有三个后端按钮（FileBrowser / WebDAV / FBQ），一排更挤，缩一点
+  backendBtnNarrow: { paddingHorizontal: 7 },
+  backendBtnTextNarrow: { fontSize: 11 },
+  testBtn: { borderWidth: 1, borderRadius: 10, paddingVertical: 10, alignItems: 'center', marginTop: 10 },
+  testBtnText: { fontSize: 14, fontWeight: '600' },
+  testResult: { fontSize: 12, marginTop: 8 },
+  sourceRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
+  sourceChip: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, maxWidth: '48%' },
+  sourceChipText: { fontSize: 12 },
   sheetHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
   sheetSubtitle: { fontSize: 12, marginTop: 2 },
   ioHint: { fontSize: 13, marginBottom: 12 },

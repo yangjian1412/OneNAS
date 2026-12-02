@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { ServerConfig, ServiceConfig, Container, SystemInfo, ThemeMode, DownloadTask, ExportPayloadV2, WebDavConfig, FileBackend, NasManagementBackend, PortainerConfig } from '@/types'
+import { ServerConfig, ServiceConfig, Container, SystemInfo, ThemeMode, DownloadTask, ExportPayloadV2, WebDavConfig, FBQConfig, FileBackend, NasManagementBackend, PortainerConfig } from '@/types'
 import { loadItem, saveItem } from '@/lib/storage'
 import { STORAGE_KEYS } from '@/lib/constants'
 import CryptoJS from 'crypto-js'
@@ -24,6 +24,7 @@ interface PersistPayload {
   fileSort: FileSort
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
+  fbqServer: FBQConfig | null
   nasManagementBackend: NasManagementBackend
   portainerServer: PortainerConfig | null
   downloads: DownloadTask[]
@@ -40,6 +41,7 @@ async function persist(s: AppState, extra?: Partial<PersistPayload>) {
     fileSort: extra?.fileSort ?? s.fileSort,
     fileBackend: extra?.fileBackend ?? s.fileBackend,
     webdavServer: extra?.webdavServer !== undefined ? extra.webdavServer : s.webdavServer,
+    fbqServer: extra?.fbqServer !== undefined ? extra.fbqServer : s.fbqServer,
     nasManagementBackend: extra?.nasManagementBackend ?? s.nasManagementBackend,
     portainerServer: extra?.portainerServer !== undefined ? extra.portainerServer : s.portainerServer,
   }
@@ -91,6 +93,7 @@ export interface AppState {
   fileSort: FileSort
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
+  fbqServer: FBQConfig | null
   nasManagementBackend: NasManagementBackend
   portainerServer: PortainerConfig | null
 
@@ -115,6 +118,7 @@ export interface AppState {
   setFileSort: (sort: FileSort) => void
   setFileBackend: (b: FileBackend) => void
   setWebDavServer: (cfg: WebDavConfig | null) => void
+  setFBQServer: (cfg: FBQConfig | null) => void
   setNasManagementBackend: (b: NasManagementBackend) => void
   setPortainerServer: (cfg: PortainerConfig | null) => void
   addDownload: (task: DownloadTask) => void
@@ -139,6 +143,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   fileSort: { by: 'name', dir: 'asc' },
   fileBackend: 'filebrowser',
   webdavServer: null,
+  fbqServer: null,
   nasManagementBackend: 'unraid',
   portainerServer: null,
   downloads: [],
@@ -161,6 +166,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
       const fileBackend = cfg.fileBackend ?? 'filebrowser'
       const webdavServer = cfg.webdavServer ?? null
+      const fbqServer = cfg.fbqServer ?? null
       const nasManagementBackend = cfg.nasManagementBackend ?? 'unraid'
       const portainerServer = cfg.portainerServer ?? null
 set({
@@ -174,10 +180,11 @@ set({
         fileSort,
         fileBackend,
         webdavServer,
+        fbqServer,
         nasManagementBackend,
         portainerServer,
       })
-      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, nasManagementBackend, portainerServer })
+      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     } catch {
       set({ loaded: true })
     }
@@ -213,6 +220,8 @@ set({
   setFileSort: (fileSort) => { set({ fileSort }); persist(get(), { fileSort }) },
   setFileBackend: (fileBackend) => { set({ fileBackend }); persist(get(), { fileBackend }) },
   setWebDavServer: (webdavServer) => { set({ webdavServer }); persist(get(), { webdavServer }) },
+  // fbq 客户端的模块态（登录票据 / 存储源）由 FileScreen 在挂载时同步，这里只存配置
+  setFBQServer: (fbqServer) => { set({ fbqServer }); persist(get(), { fbqServer }) },
   setNasManagementBackend: (nasManagementBackend) => { set({ nasManagementBackend }); persist(get(), { nasManagementBackend }) },
   setPortainerServer: (portainerServer) => { set({ portainerServer }); persist(get(), { portainerServer }) },
   addDownload: (task) => set((state) => ({ downloads: [...state.downloads, task] })),
@@ -254,10 +263,11 @@ set({
     const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
     const fileBackend = cfg.fileBackend ?? 'filebrowser'
     const webdavServer = cfg.webdavServer ?? null
+    const fbqServer = cfg.fbqServer ?? null
     const nasManagementBackend = cfg.nasManagementBackend ?? 'unraid'
     const portainerServer = cfg.portainerServer ?? null
-    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, nasManagementBackend, portainerServer })
-    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, nasManagementBackend, portainerServer })
+    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     return { ok: true }
   },
 
@@ -273,6 +283,7 @@ set({
       fileSort: s.fileSort,
       fileBackend: s.fileBackend,
       webdavServer: s.webdavServer,
+      fbqServer: s.fbqServer,
       nasManagementBackend: s.nasManagementBackend,
       portainerServer: s.portainerServer,
     })
