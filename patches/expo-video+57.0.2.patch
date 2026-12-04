@@ -1,0 +1,41 @@
+diff --git a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
+index 460fb7b..f02f535 100644
+--- a/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
++++ b/node_modules/expo-video/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
+@@ -24,9 +24,35 @@ fun buildBaseDataSourceFactory(context: Context, videoSource: VideoSource): Data
+   }
+ }
+ 
++// One NAS: 整个进程共用一个 OkHttpClient（连接池才有效），只允许 HTTP/1.1，并且给 fbq 的内联流补上 Range。
++// 1) 限定 h1：OkHttp 默认协商 HTTP/2，实测 fbq 的 /api/media/stream 那条流在 h2 上会在拿到响应头之前
++//    被 RST（StreamResetException: INTERNAL_ERROR），同一个 URL 走 h1 正常。
++// 2) 补 Range（这才是原生流式「永远不出时长」的真正原因）：fbq 的 /media/stream **不带 Range 时不写任何
++//    响应，直接关闭连接**（实测：raw socket 收到 0 字节，连状态行都没有；服务端源码里本想返回 416）。
++//    media3 第一次打开文件时 position=0、长度未知，按 HTTP 语义它就是不发 Range 的
++//    （HttpUtil.buildRangeRequestHeader 此时返回 null），于是播放器每次都拿到「连接被关闭」，
++//    只会重试、不报错 —— 用户看到的就是「卡住，多久都不播，也没有错误」。浏览器对 <audio>/<video>
++//    永远发 Range: bytes=0-，所以网页端没事。这里照浏览器补一次；服务端按 4 MiB 上限给第一段，
++//    后面的续传 media3 自己会带 Range: bytes=<pos>-，不需要再管。
++private val mediaRangeInterceptor = okhttp3.Interceptor { chain ->
++  val request = chain.request()
++  if (request.header("Range") == null && request.url.encodedPath.endsWith("/media/stream")) {
++    chain.proceed(request.newBuilder().header("Range", "bytes=0-").build())
++  } else {
++    chain.proceed(request)
++  }
++}
++
++private val sharedHttpClient by lazy {
++  OkHttpClient.Builder()
++    .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
++    .addInterceptor(mediaRangeInterceptor)
++    .build()
++}
++
+ @OptIn(UnstableApi::class)
+ fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): OkHttpDataSource.Factory {
+-  val client = OkHttpClient.Builder().build()
++  val client = sharedHttpClient
+ 
+   // If the application name has ANY non-ASCII characters, we need to strip them out. This is because using non-ASCII characters
+   // in the User-Agent header can cause issues with getting the media to play.

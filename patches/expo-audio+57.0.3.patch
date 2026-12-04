@@ -9,10 +9,36 @@ index 0000000..b6a6795
 +.gradle
 +.kotlin
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
-index 992239b..ef57a73 100644
+index 992239b..5a007b1 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
-@@ -525,6 +525,20 @@ class AudioModule : Module() {
+@@ -49,7 +49,24 @@ class AudioModule : Module() {
+   private lateinit var audioManager: AudioManager
+   private val context: Context
+     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+-  private val httpClient = OkHttpClient()
++  // One NAS: 与 expo-video 的 DataSourceUtils 同一处改动，三点：
++  // 1) 只允许 HTTP/1.1（OkHttp 默认协商 h2，fbq 的 /api/media/stream 那条流在 h2 上会被 RST）。
++  // 2) 给 fbq 的内联流补 Range：不带 Range 时服务端不写任何响应、直接关闭连接，而 media3 第一次打开
++  //    （position=0、长度未知）按 HTTP 语义就是不发 Range，于是播放器只会重试、不报错，界面表现为
++  //    「多久都不播」。这里照浏览器补 Range: bytes=0-（服务端按 4 MiB 分片给，之后的续传它自己会带 Range）。
++  // 3) 模块内复用一个 client，避免每次播放都重新做一次 TLS 握手。
++  private val mediaRangeInterceptor = okhttp3.Interceptor { chain ->
++    val request = chain.request()
++    if (request.header("Range") == null && request.url.encodedPath.endsWith("/media/stream")) {
++      chain.proceed(request.newBuilder().header("Range", "bytes=0-").build())
++    } else {
++      chain.proceed(request)
++    }
++  }
++  private val httpClient = OkHttpClient.Builder()
++    .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
++    .addInterceptor(mediaRangeInterceptor)
++    .build()
+ 
+   private val players = ConcurrentHashMap<String, AudioPlayer>()
+   private val recorders = ConcurrentHashMap<String, AudioRecorder>()
+@@ -525,6 +542,20 @@ class AudioModule : Module() {
          }
        }
  
@@ -70,7 +96,7 @@ index c76a9fd..c61ee76 100644
      ref.playbackParameters = PlaybackParameters(playbackRate, pitch)
    }
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
-index 196a5d5..bed0cfd 100644
+index 196a5d5..64435f4 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 @@ -2,6 +2,7 @@ package expo.modules.audio.service
@@ -101,7 +127,7 @@ index 196a5d5..bed0cfd 100644
        }
      }
  
-@@ -171,10 +178,77 @@ class AudioControlsService : MediaSessionService() {
+@@ -171,10 +178,76 @@ class AudioControlsService : MediaSessionService() {
      )
    }
  
@@ -172,14 +198,13 @@ index 196a5d5..bed0cfd 100644
 +
    private fun buildNotification(): Notification? {
      val session = mediaSession ?: return null
-+    android.util.Log.d("AudioControlsService", "buildNotification called, currentPlayMode=$currentPlayMode lyricsToggle=$lyricsToggle")
  
      val builder = NotificationCompat.Builder(this, CHANNEL_ID)
 +      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
        .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
        // If the title is null or empty string android sets the notification to "<AppName> is running..." we want to keep the notification empty so we \u200E to keep the text empty.
        .setContentTitle(currentMetadata?.title ?: "\u200E")
-@@ -188,69 +262,87 @@ class AudioControlsService : MediaSessionService() {
+@@ -188,49 +261,66 @@ class AudioControlsService : MediaSessionService() {
      val style = MediaStyleNotificationHelper.MediaStyle(session)
  
      // Older Android system UI expects explicit notification actions for transport controls.
@@ -285,13 +310,8 @@ index 196a5d5..bed0cfd 100644
 +    style.setShowActionsInCompactView(*compactViewIndices.toIntArray())
  
      builder.setStyle(style)
--    return builder.build()
-+    val n = builder.build()
-+    android.util.Log.d("AudioControlsService", "buildNotification actions=${n.actions.size} title=${n.extras?.getString(Notification.EXTRA_TITLE)}")
-+    return n
-   }
- 
-   private fun updateSessionCustomLayout(isPlaying: Boolean) {
+     return builder.build()
+@@ -240,17 +330,16 @@ class AudioControlsService : MediaSessionService() {
      val session = mediaSession ?: return
      val mediaButtons = mutableListOf<CommandButton>()
  
@@ -319,7 +339,7 @@ index 196a5d5..bed0cfd 100644
  
      // Add play/pause button (always present)
      mediaButtons.add(
-@@ -262,20 +354,51 @@ class AudioControlsService : MediaSessionService() {
+@@ -262,20 +351,51 @@ class AudioControlsService : MediaSessionService() {
          .build()
      )
  
@@ -384,7 +404,7 @@ index 196a5d5..bed0cfd 100644
    }
  
    private fun postOrStartForegroundNotification(startInForeground: Boolean) {
-@@ -367,11 +490,13 @@ class AudioControlsService : MediaSessionService() {
+@@ -367,11 +487,13 @@ class AudioControlsService : MediaSessionService() {
  
        appContext?.mainQueue?.launch {
          val context = appContext?.reactContext ?: return@launch
@@ -400,7 +420,7 @@ index 196a5d5..bed0cfd 100644
            .build()
  
          // Replace the basic media session with a session connected to our playback service.
-@@ -448,11 +573,13 @@ class AudioControlsService : MediaSessionService() {
+@@ -448,11 +570,13 @@ class AudioControlsService : MediaSessionService() {
        sessionMetadataPlayer = null
        appContext?.mainQueue?.launch {
          val context = appContext?.reactContext ?: return@launch
@@ -416,7 +436,7 @@ index 196a5d5..bed0cfd 100644
            .build()
  
          player.mediaSession.release()
-@@ -559,6 +686,11 @@ class AudioControlsService : MediaSessionService() {
+@@ -559,6 +683,11 @@ class AudioControlsService : MediaSessionService() {
      const val ACTION_SEEK_FORWARD = "expo.modules.audio.action.SEEK_FORWARD"
      const val ACTION_SEEK_BACKWARD = "expo.modules.audio.action.SEEK_BACKWARD"
  
