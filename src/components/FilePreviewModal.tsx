@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { View, Text, ScrollView, TextInput, TouchableOpacity, ActivityIndicator, Modal, Alert, Platform, StatusBar, StyleSheet, Image, Pressable, PanResponder, KeyboardAvoidingView } from 'react-native'
 import { WebView } from 'react-native-webview'
 import * as FileSystem from 'expo-file-system/legacy'
@@ -36,8 +36,19 @@ function decodeTextBuffer(buf: ArrayBuffer): string {
   }
 }
 
+// 交给系统应用时要带正确的 MIME：只有 office 类型的话，音视频会退化成
+// application/octet-stream，Android 只能弹一堆不相干的应用，而不是把播放器拉起来。
 const MIME_MAP: Record<string, string> = {
   pdf: 'application/pdf',
+  // 音频
+  mp3: 'audio/mpeg', m3u: 'audio/x-mpegurl', m3u8: 'application/x-mpegURL', flac: 'audio/flac',
+  m4a: 'audio/mp4', m4b: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg',
+  oga: 'audio/ogg', opus: 'audio/opus', mka: 'audio/x-matroska', ape: 'audio/x-ape',
+  wma: 'audio/x-ms-wma', aiff: 'audio/aiff',
+  // 视频
+  mp4: 'video/mp4', m4v: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm',
+  mov: 'video/quicktime', avi: 'video/x-msvideo', ts: 'video/mp2t', flv: 'video/x-flv',
+  m2ts: 'video/mp2t', '3gp': 'video/3gpp',
   doc: 'application/msword',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xls: 'application/vnd.ms-excel',
@@ -88,9 +99,60 @@ export default function FilePreviewModal({ visible, file, server, token, backend
   const fbqMedia: FbqMedia | null = file && backend === 'fbq' && fbqServer
     ? { cfg: fbqServer, item: file, token }
     : null
-  // fbq 的音视频走 /api/media/stream（Range 友好，能直接拖动进度）；拿不到内联凭证时退回下载直链
+  // fbq 的音视频一律先走原生 /api/media/stream（Range 友好、能直接拖进度）。播放前不做额外探测：
+  // 探测要另开一条连接并读掉一段响应体，本身就是延迟。
+  // 注意：这条端点**只在请求带 Range 时才回应**（不带 Range 时服务端直接关闭连接，播放器拿不到任何响应，
+  // 只会不停重试也不报错）—— 这一点由 patches/expo-video、patches/expo-audio 里的 OkHttp 拦截器补齐，
+  // 见那两处注释。这里只负责：慢的时候给一行说明 + 「换下载直链播放」按钮，**不自动换地址**。
   const [mediaInfo, setMediaInfo] = useState<{ url: string; viewToken: string | null } | null>(null)
+  const mediaInfoRef = useRef<{ url: string; viewToken: string | null } | null>(null)
+  // 原生内联流的地址：两种地址之间来回切时用
+  const nativeMediaRef = useRef<{ url: string; viewToken: string } | null>(null)
+  const usingFallbackRef = useRef(false)
+  const [usingFallback, setUsingFallback] = useState(false)
+  const slowNoteRef = useRef(false)
+  const setMediaUrl = useCallback((info: { url: string; viewToken: string | null } | null) => {
+    mediaInfoRef.current = info
+    setMediaInfo(info)
+  }, [])
   const [mediaNote, setMediaNote] = useState('')
+  // 下载直链：等价于 fb 的 /api/raw（不带 inline，带 ?auth=），内联流不通时的另一条路
+  const fallbackMediaUrl = fbqMedia ? fbq.streamFallbackUrl(fbqMedia.cfg, fbqMedia.item.path, fbqMedia.token) : ''
+  const switchToDownload = useCallback((note = '已改用下载直链播放') => {
+    if (!fallbackMediaUrl || usingFallbackRef.current) return
+    usingFallbackRef.current = true
+    setUsingFallback(true)
+    slowNoteRef.current = false
+    setMediaNote(note)
+    // 切到直链时保留 viewToken：服务端转码会话不依赖 /media/stream，不该跟着一起没
+    setMediaUrl({ url: fallbackMediaUrl, viewToken: mediaInfoRef.current?.viewToken ?? null })
+  }, [fallbackMediaUrl, setMediaUrl])
+  const switchToNative = useCallback(() => {
+    const native = nativeMediaRef.current
+    if (!native || !usingFallbackRef.current) return
+    usingFallbackRef.current = false
+    setUsingFallback(false)
+    slowNoteRef.current = false
+    setMediaNote('已切回内联流播放')
+    setMediaUrl(native)
+  }, [setMediaUrl])
+  const switchMedia = useCallback(() => {
+    if (usingFallbackRef.current) switchToNative(); else switchToDownload()
+  }, [switchToDownload, switchToNative])
+  // 按钮文字：现在用的是内联流就提示可以换下载直链，反之提示可以换回来
+  const mediaSwitchLabel = fbqMedia ? (usingFallback ? '换回流式播放' : '换下载直链播放') : undefined
+  // 播放超过 2s 还没读到时长：只是慢，不擅自换地址（换地址一样要等首字节）
+  const onMediaSlow = useCallback(() => {
+    if (slowNoteRef.current || usingFallbackRef.current) return
+    slowNoteRef.current = true
+    setMediaNote('还在连这台服务端，没读到播放进度；着急可以点下面的「换下载直链播放」')
+  }, [])
+  // 读到时长：把上面那条提示清掉
+  const onMediaLoaded = useCallback(() => {
+    if (!slowNoteRef.current) return
+    slowNoteRef.current = false
+    setMediaNote('')
+  }, [])
   // fbq 的 Office/文档默认走服务端渲染的预览图（/api/resources/preview），失败再落到系统应用
   const fileExt = (file?.name ?? '').split('.').pop()?.toLowerCase() ?? ''
   const docPreviewable = !!fbqMedia
@@ -105,36 +167,35 @@ export default function FilePreviewModal({ visible, file, server, token, backend
     setDocMode(docPreviewable && category === 'system' ? 'server' : 'system')
   }, [file?.path, docPreviewable, category])
   useEffect(() => {
-    if (!visible || !file) { setMediaInfo(null); return }
+    if (!visible || !file) { setMediaUrl(null); return }
     if (category !== 'video' && category !== 'audio') return
-    if (!fbqMedia) { setMediaInfo({ url: rawUrl, viewToken: null }); return }
+    if (!fbqMedia) { setMediaUrl({ url: rawUrl, viewToken: null }); return }
     let cancelled = false
-    setMediaInfo(null)
+    setMediaUrl(null)
     setMediaNote('')
+    nativeMediaRef.current = null
+    usingFallbackRef.current = false
+    slowNoteRef.current = false
+    setUsingFallback(false)
     ;(async () => {
       fbq.setConfig(fbqMedia.cfg)
-      if (!fbq.supportsInlineView(fbqMedia.cfg)) {
-        if (!cancelled) { setMediaNote('长期 API Token 模式服务端不发内联凭证，已用下载直链播放'); setMediaInfo({ url: rawUrl, viewToken: null }) }
+      // 内联凭证是 /media/stream 必需的，这一次 POST 省不掉（服务端会复用并续期，
+      // 同一存储源在进程内按有效期缓存，之后再开播不用再请求）
+      const grant = await fbq.ensureViewToken(fbqMedia.cfg, fbqMedia.item.viewToken)
+      if (cancelled) return
+      if (grant.token) {
+        // 拿到凭证就直接把原生流地址交给播放器：不在这个关键路径上再探一次（另开连接、还要读掉一段
+        // 响应体，反而把首字节推后），也不要自动换地址 —— 慢的话给提示，用户自己决定要不要换
+        const stream = fbq.streamUrl(fbqMedia.cfg, fbqMedia.item.path, grant.token, fbqMedia.token)
+        nativeMediaRef.current = { url: stream, viewToken: grant.token }
+        setMediaUrl({ url: stream, viewToken: grant.token })
         return
       }
-      const viewToken = await fbq.ensureViewToken(fbqMedia.cfg, fbqMedia.item.viewToken)
-      if (cancelled) return
-      if (viewToken) {
-        const stream = fbq.streamUrl(fbqMedia.cfg, fbqMedia.item.path, viewToken, fbqMedia.token)
-        // 先探一次再交给播放器：服务端不给这个流（403/404）时换下载直链，
-        // 剩下的失败只可能是设备播放器不支持这个编码
-        const probe = await fbq.probeMedia(stream, fbqMedia.token)
-        if (!cancelled) {
-          if (probe.ok) { setMediaInfo({ url: stream, viewToken }); return }
-          setMediaNote(`内联流不可用（HTTP ${probe.status}），已改用下载直链`)
-        }
-      } else if (!cancelled) {
-        setMediaNote('未取到内联凭证，已改用下载直链')
-      }
-      setMediaInfo({ url: rawUrl, viewToken: null })
+      // 拿不到内联凭证就没有原生这条路（长期 API Token 模式下服务端不发这种凭证），只能用下载直链
+      switchToDownload(`内联凭证不可用（${grant.error ?? '未知原因'}），已改用下载直链`)
     })()
     return () => { cancelled = true }
-  }, [visible, file?.path, category, backend, rawUrl, fbqServer?.url, token])
+  }, [visible, file?.path, category, backend, rawUrl, fbqServer?.url, token, switchToDownload, setMediaUrl])
 
   useEffect(() => {
     if (!visible || !file || !isTextLike) return
@@ -288,10 +349,11 @@ export default function FilePreviewModal({ visible, file, server, token, backend
               headers={authHeaders}
               fbqMedia={fbqMedia}
               viewToken={mediaInfo?.viewToken ?? null}
-              fallbackUrl={mediaInfo && mediaInfo.url !== rawUrl ? rawUrl : null}
-              rawUrl={fbqMedia ? rawUrl : undefined}
-              fileName={file.name}
               note={mediaNote}
+              switchLabel={fbqMedia ? mediaSwitchLabel : undefined}
+              onSwitch={fbqMedia ? switchMedia : undefined}
+              onSlow={fbqMedia ? onMediaSlow : undefined}
+              onLoaded={onMediaLoaded}
             />
           )
         ) : category === 'audio' ? (
@@ -301,12 +363,16 @@ export default function FilePreviewModal({ visible, file, server, token, backend
             </View>
           ) : (
             <AudioPlayer
+              key={mediaInfo?.url || rawUrl}
               url={mediaInfo?.url || rawUrl}
               headers={authHeaders}
               fileName={file.name}
               filePath={file.path}
-              rawUrl={fbqMedia ? rawUrl : undefined}
               note={mediaNote}
+              switchLabel={fbqMedia ? mediaSwitchLabel : undefined}
+              onSwitch={fbqMedia ? switchMedia : undefined}
+              onSlow={fbqMedia ? onMediaSlow : undefined}
+              onLoaded={onMediaLoaded}
             />
           )
         ) : category === 'html' && !editing ? (
@@ -481,7 +547,12 @@ function DocPreviewViewer({ url, headers, onFallback }: {
   )
 }
 
-function SystemViewer({ url, headers, fileName, onOpened }: { url: string; headers: Record<string, string>; fileName: string; onOpened: () => void }) {
+function SystemViewer({ url, headers, fileName, onOpened }: {
+  url: string
+  headers: Record<string, string>
+  fileName: string
+  onOpened: () => void
+}) {
   const [phase, setPhase] = useState<'downloading' | 'opening' | 'error'>('downloading')
   const [errorMsg, setErrorMsg] = useState('')
 
@@ -565,26 +636,61 @@ function HtmlSourceView({ url, headers }: { url: string; headers: Record<string,
   )
 }
 
+// expo-video / expo-audio 都是 Media3 的包装，网络层的失败不会成为 JS 异常（音频连错误事件都没有），
+// 只能自己盯「给了地址之后能不能读到时长」。这里只做两件事：
+//   慢（超过 SLOW_MS 还没读到时长）→ 通知上层显示一行说明
+//   读到时长 → 通知上层把那条说明清掉
+// 不自动换播放地址：换地址并不会更快（哪条地址都要等首字节），要不要换由用户自己点按钮决定。
+const MEDIA_SLOW_MS = 2000
+const MEDIA_POLL_MS = 250
+
+// 播放组件用的回调：慢（显示说明）/ 载入成功（清掉说明）
+type PlaybackHealthHandlers = { onSlow?: () => void; onLoaded?: () => void }
+
+function usePlaybackHealth(player: unknown, url: string, handlers: PlaybackHealthHandlers): void {
+  const handlersRef = useRef(handlers)
+  handlersRef.current = handlers
+  useEffect(() => {
+    const startedAt = Date.now()
+    let slowFired = false
+    let loaded = false
+    const timer = setInterval(() => {
+      try {
+        const st = (player as any).currentStatus
+        loaded = !!st?.isLoaded || Number(st?.duration) > 0
+      } catch { loaded = false }
+      const elapsed = Date.now() - startedAt
+      if (loaded) {
+        clearInterval(timer)
+        if (elapsed > MEDIA_SLOW_MS) console.log(`[media] 载入成功，用时 ${elapsed}ms`)
+        handlersRef.current.onLoaded?.()
+        return
+      }
+      if (!slowFired && elapsed >= MEDIA_SLOW_MS) {
+        slowFired = true
+        console.log(`[media] ${elapsed}ms 还没读到时长：${url}`)
+        handlersRef.current.onSlow?.()
+      }
+    }, MEDIA_POLL_MS)
+    return () => clearInterval(timer)
+  }, [player, url])
+}
+
 // fbq 视频：字幕轨来自服务端（内嵌 + 外挂都能抽），转码会话只有 v2.2+ 有。
 // expo-video 不支持外挂字幕文件，所以这里解析 SRT/VTT 自己渲染一层。
-function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, fileName, note }: {
+function VideoViewer({ url, headers, fbqMedia, viewToken, note, switchLabel, onSwitch, onSlow, onLoaded }: PlaybackHealthHandlers & {
   url: string
   headers: Record<string, string>
   fbqMedia?: FbqMedia | null
   viewToken?: string | null
-  // 内联流（/media/stream）失败时改用它：download 端点对 Range 更宽松，也不依赖 viewToken
-  fallbackUrl?: string | null
-  // 交给系统播放器（下载后 ACTION_VIEW）：设备播放器放不了的编码走这条路
-  rawUrl?: string
-  fileName?: string
   // 播放地址是怎么来的（内联流 / 下载直链），失败时用户能看到原因
   note?: string
+  // 「换下载直链播放 / 换回流式播放」按钮（内联流首字节慢的时候用户想自己切）
+  switchLabel?: string
+  onSwitch?: () => void
 }) {
   const player = useVideoPlayer({ uri: url, headers })
   const [playError, setPlayError] = useState('')
-  const [playNote, setPlayNote] = useState('')
-  const [openSystem, setOpenSystem] = useState(false)
-  const triedFallbackRef = useRef(false)
   const [tracks, setTracks] = useState<Array<{ name: string; language: string; title: string; embedded: boolean }>>([])
   const [trackIndex, setTrackIndex] = useState(-1)
   const [subtitle, setSubtitle] = useState('')
@@ -597,23 +703,18 @@ function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, f
   const cfgUrl = fbqMedia?.cfg?.url
   const itemPath = fbqMedia?.item?.path
 
-  // 播放失败要能看见原因；内联流失败时自动降级到下载直链再试一次
-  //（/media/stream 要求请求必须带 Range，且 viewToken 可能已过期，这两种情况都会直接报错）
+  // 载入情况由这个健康检查盯：慢就显示说明，读到时长就把说明清掉
+  usePlaybackHealth(player, url, { onSlow, onLoaded })
+
+  // Media3 的报错要显示出来（不自动换地址，换不换由上面的按钮决定）
   useEffect(() => {
     const sub = (player as any).addListener?.('statusChange', (payload: any) => {
       if (payload?.status === 'readyToPlay') { setPlayError(''); return }
       if (payload?.status !== 'error') return
-      const message = String(payload?.error?.message ?? '播放器无法载入该文件（格式或编码不支持）')
-      if (!triedFallbackRef.current && fallbackUrl && fallbackUrl !== url) {
-        triedFallbackRef.current = true
-        setPlayNote('内联流不可用，已改用下载直链播放')
-        try { player.replace({ uri: fallbackUrl, headers }) } catch { setPlayError(message) }
-        return
-      }
-      setPlayError(message)
+      setPlayError(String(payload?.error?.message ?? '播放器无法载入该文件（格式或编码不支持）'))
     })
     return () => sub?.remove?.()
-  }, [player, url, fallbackUrl, headers])
+  }, [player])
 
   useEffect(() => {
     if (!fbqMedia || !itemPath) return
@@ -713,9 +814,6 @@ function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, f
     ? '字幕 关'
     : `字幕 ${tracks[trackIndex]?.title || tracks[trackIndex]?.language || tracks[trackIndex]?.name || '开'}`
 
-  if (openSystem && rawUrl && fileName) {
-    return <SystemViewer url={rawUrl} headers={headers} fileName={fileName} onOpened={() => {}} />
-  }
   return (
     <View style={styles.mediaContainer}>
       <View style={styles.mediaPlayer}>
@@ -734,12 +832,12 @@ function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, f
           <View style={styles.playErrorBox}>
             <Text selectable style={styles.playErrorText}>{`播放失败：${playError}`}</Text>
             <Text style={styles.playErrorHint}>
-              {transcodeSupported ? '可以点下面的「转码播放」让服务端转成通用格式' : '可以点下面的「系统播放器」换个播放器打开'}
+              {transcodeSupported ? '可以点下面的「转码播放」让服务端转成通用格式' : '也可以回文件页用「下载」存到手机里再播'}
             </Text>
           </View>
         ) : null}
       </View>
-      {(tracks.length > 0 || transcodeSupported || playNote || playError || rawUrl) && (
+      {(tracks.length > 0 || transcodeSupported || playError || note || switchLabel) && (
         <View style={styles.mediaToolbar}>
           {tracks.length > 0 ? (
             <TouchableOpacity style={styles.mediaToolButton} onPress={cycleSubtitle}>
@@ -751,32 +849,32 @@ function VideoViewer({ url, headers, fbqMedia, viewToken, fallbackUrl, rawUrl, f
               <Text style={styles.mediaToolText}>{transcodeBusy ? '转码中…' : transcode ? '关闭转码' : '转码播放'}</Text>
             </TouchableOpacity>
           ) : null}
-          {rawUrl ? (
-            <TouchableOpacity style={styles.mediaToolButton} onPress={() => setOpenSystem(true)}>
-              <Text style={styles.mediaToolText}>系统播放器</Text>
+          {switchLabel && onSwitch ? (
+            <TouchableOpacity style={styles.mediaToolButton} onPress={onSwitch}>
+              <Text style={styles.mediaToolText}>{switchLabel}</Text>
             </TouchableOpacity>
           ) : null}
           {transcodeNote ? <Text style={styles.mediaToolNote} numberOfLines={1}>{transcodeNote}</Text> : null}
-          {!transcodeNote && (playNote || note) ? <Text style={styles.mediaToolNote} numberOfLines={1}>{playNote || note}</Text> : null}
+          {!transcodeNote && note ? <Text style={styles.mediaToolNote} numberOfLines={1}>{note}</Text> : null}
         </View>
       )}
     </View>
   )
 }
 
-function AudioPlayer({ url, headers, fileName, filePath, rawUrl, note }: {
+function AudioPlayer({ url, headers, fileName, filePath, note, switchLabel, onSwitch, onSlow, onLoaded }: PlaybackHealthHandlers & {
   url: string
   headers: Record<string, string>
   fileName?: string
   filePath?: string
-  // 设备播放器放不了这个编码时，交给系统播放器（下载后 ACTION_VIEW）
-  rawUrl?: string
-  // 播放地址来源说明（内联流不可用时换成下载直链）
+  // 播放地址来源 / 慢连接说明
   note?: string
+  // 「换下载直链播放 / 换回流式播放」按钮（内联流首字节慢的时候用户想自己切）
+  switchLabel?: string
+  onSwitch?: () => void
 }) {
   const t = useTheme()
   const player = useAudioPlayer({ uri: url, headers })
-  const [openSystem, setOpenSystem] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [progress, setProgress] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -785,6 +883,9 @@ function AudioPlayer({ url, headers, fileName, filePath, rawUrl, note }: {
   const barWidth = useRef(0)
   const barLeft = useRef(0)
   const seekFn = useRef<(pageX: number, doSeek: boolean) => void>(() => {})
+
+  // 播放器自己失败（探测过了但放不出来）：交给上层换下载直链
+  usePlaybackHealth(player, url, { onSlow, onLoaded })
 
   useEffect(() => {
     let cancelled = false
@@ -876,9 +977,6 @@ function AudioPlayer({ url, headers, fileName, filePath, rawUrl, note }: {
     })
   ).current
 
-  if (openSystem && rawUrl && fileName) {
-    return <SystemViewer url={rawUrl} headers={headers} fileName={fileName} onOpened={() => {}} />
-  }
   return (
     <View style={styles.audioContainer}>
       <Pressable onPress={togglePlay} style={[styles.audioPlayBtn, { backgroundColor: t.primary }]}>
@@ -903,10 +1001,10 @@ function AudioPlayer({ url, headers, fileName, filePath, rawUrl, note }: {
       <Text style={[styles.audioTime, { color: t.text }]}>
         {formatTime(currentTime)} / {formatTime(duration)}
       </Text>
-      {note ? <Text style={[styles.audioNote, { color: t.textMuted }]} numberOfLines={2}>{note}</Text> : null}
-      {rawUrl && fileName ? (
-        <TouchableOpacity style={[styles.audioAltBtn, { borderColor: t.border }]} onPress={() => setOpenSystem(true)}>
-          <Text style={[styles.audioAltText, { color: t.textSecondary }]}>用系统播放器打开</Text>
+      {note ? <Text style={[styles.audioNote, { color: t.textMuted }]} numberOfLines={3}>{note}</Text> : null}
+      {switchLabel && onSwitch ? (
+        <TouchableOpacity style={[styles.audioSwitchBtn, { borderColor: t.border }]} onPress={onSwitch}>
+          <Text style={[styles.audioSwitchText, { color: t.textSecondary }]}>{switchLabel}</Text>
         </TouchableOpacity>
       ) : null}
     </View>
@@ -959,8 +1057,8 @@ const styles = StyleSheet.create({
   audioProgressWrap: { width: '100%', paddingVertical: 12, marginTop: 4 },
   audioProgressTrack: { height: 4, backgroundColor: '#333', borderRadius: 2, justifyContent: 'center' },
   audioThumb: { width: 14, height: 14, borderRadius: 7, position: 'absolute', marginLeft: -7, top: -5 },
-  // 音频播放地址来源说明 + 换系统播放器的入口（编码不支持时至少能把文件交给别的播放器）
+  // 音频播放地址来源说明（内联流换成下载直链时界面要说清楚）
   audioNote: { marginTop: 14, fontSize: 12, textAlign: 'center' },
-  audioAltBtn: { marginTop: 16, borderWidth: 1, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8 },
-  audioAltText: { fontSize: 13 },
+  audioSwitchBtn: { marginTop: 16, borderWidth: 1, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8, alignSelf: 'center' },
+  audioSwitchText: { fontSize: 13 },
 })

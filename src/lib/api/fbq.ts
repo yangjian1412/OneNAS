@@ -502,23 +502,25 @@ export function downloadUrl(
   })
 }
 
+// 一律先试原生内联流。它失败的原因可能是服务端（403/404），也可能是这条连接上 HTTP/2 的流被中断
+// —— 后者只有播放器自己会撞上，所以由播放器层的健康检查接住，再退回下面的下载直链。
+
+// 播放器 / 系统播放器用的备用直链：等价于 fb 的 /api/raw —— http.ServeContent 支持 Range，
+// 没有 /media/stream 的 4 MiB 分片限制，也不需要 viewToken。
+// 音视频**不能**加 inline=true：服务端 resolveDownloadInlineDisposition 会返回 403 ErrUseMediaStream。
+// 带上 ?auth= 是因为系统播放器不一定能带自定义 header。
+export function streamFallbackUrl(cfg: FBQConfig, path: string, token: string): string {
+  return withAuthParam(downloadUrl(cfg, path), token)
+}
+
 // 内联播放（Range 友好）：需要 viewToken，只有会话型 token 能拿到
 export function streamUrl(cfg: FBQConfig, path: string, viewToken: string, token: string): string {
   const url = apiUrl(cfg, 'media/stream', { file: path, source: activeSource(cfg), viewToken })
   return withAuthParam(url, token)
 }
 
-// 播放前先探一次（只取前 1KB）：把「这个 URL 服务端不给」和「设备播放器放不了这个编码」分开。
-// 前者可以提前换下载直链，后者只能提示用户换播放器或转码。
-// /media/stream 与 /resources/download 都接受 Range，成功是 206（个别反代会给 200）。
-export async function probeMedia(url: string, token: string): Promise<{ ok: boolean; status: number }> {
-  try {
-    const res = await fetchTimeout(url, { headers: { ...authHeader(token), Range: 'bytes=0-1023' } })
-    return { ok: res.status === 206 || res.status === 200, status: res.status }
-  } catch {
-    return { ok: false, status: 0 }
-  }
-}
+// 播放前不再做「先探一次」这种事：探测要另开一条连接、还要把响应读干净，在首字节本来就慢的
+// 服务端上它自己就是延迟；内联流能不能放，交给播放器 + 载入健康检查判断（慢就提示，用户可手动换）。
 
 interface ViewTokenResponse {
   viewToken?: string
@@ -530,23 +532,29 @@ interface ViewTokenResponse {
 // 停留太久过期而 403；这里总是走一次 view-token 接口（服务端 refreshViewGrant 会复用并续期）。
 const viewTokenCache = new Map<string, { token: string; expiresAt: number }>()
 
-export async function ensureViewToken(cfg: FBQConfig, existing?: string, source = activeSource(cfg)): Promise<string | null> {
-  if (!supportsInlineView(cfg)) return null
-  if (!source) return null
+// 失败原因要能显示出来（403 / 401 这类只在这里看得见，界面上否则只剩"不能播放"）
+export async function ensureViewToken(
+  cfg: FBQConfig, existing?: string, source = activeSource(cfg),
+): Promise<{ token: string | null; error?: string }> {
+  if (!supportsInlineView(cfg)) return { token: null, error: '配了长期 API Token，服务端只给网页会话型 token 发内联凭证' }
+  if (!source) return { token: null, error: '没有可用的存储源' }
   const cached = viewTokenCache.get(source)
-  if (cached && cached.expiresAt > Date.now() + 5000) return cached.token
+  if (cached && cached.expiresAt > Date.now() + 5000) return { token: cached.token }
   try {
-    const res = await requestJson<ViewTokenResponse>(cfg, 'resources/view-token', {
+    const res = await request(cfg, 'resources/view-token', {
       source,
       ...(existing ? { viewToken: existing } : {}),
     }, { method: 'POST' })
-    const token = res?.viewToken
-    if (!token) return null
-    const expiresAt = res?.expiresAt ? res.expiresAt * 1000 : Date.now() + 15 * 60 * 1000
+    const text = await res.text()
+    if (!res.ok) return { token: null, error: `HTTP ${res.status} ${(text || '').slice(0, 80).trim()}` }
+    const payload = JSON.parse(text) as ViewTokenResponse
+    const token = payload?.viewToken
+    if (!token) return { token: null, error: '服务端没有返回 viewToken' }
+    const expiresAt = payload?.expiresAt ? payload.expiresAt * 1000 : Date.now() + 15 * 60 * 1000
     viewTokenCache.set(source, { token, expiresAt })
-    return token
-  } catch {
-    return null
+    return { token }
+  } catch (err: any) {
+    return { token: null, error: err?.message ?? '请求失败' }
   }
 }
 
