@@ -30,8 +30,16 @@ export const SERVICE_VERSIONS: ServiceVersionInfo[] = [
   {
     key: 'fbq',
     name: 'FBQ',
-    version: '1.0.0',
+    version: '1.0.1',
     entries: [
+      {
+        version: '1.0.1',
+        items: [
+          '修复音视频内联流不出声：播放请求缺 Range 时服务端会直接断开连接，客户端补上后 flac 等可直接起播、拖进度',
+          '播放慢时不擅自换地址，给「换下载直链播放」按钮，可切到下载直链或切回流式',
+          '拿不到内联凭证时说明原因，并改走下载直链',
+        ],
+      },
       { version: '1.0.0', items: ['上线 FileBrowser Quantum 后端：浏览、搜索、分享、打包下载、预览与播放（含服务端字幕/转码）'] },
     ],
   },
