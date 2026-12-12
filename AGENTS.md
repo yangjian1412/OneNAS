@@ -219,6 +219,18 @@ FileBrowser 已归档，**fbq（FileBrowser Quantum）是它的活跃分支**，
 - **字幕**：`GET /api/media/metadata`（字幕轨列表，内嵌 + 外挂都列出来）+ `GET /api/media/subtitles?path=&name=&embedded=true`（文本）。**expo-video 不支持外挂字幕文件**，所以自己解析 SRT/VTT（`src/lib/subtitles.ts`）并叠加渲染，用 `player.timeUpdateEventInterval` + `timeUpdate` 事件同步时间，不 patch expo-video。
 - **本期不做**：列表缩略图（`/api/resources/preview` 只用于文档预览，不在列表里显示）。搜索 `GET /api/tools/search?query=&sources=csv` 无流式接口 → `fmSearchStream` 签名不变，内部一次取完再喂 `onItem`。
 - 参考源码在 `ref-src/filebrowser-quantum-src/`（`.gitignore` 已忽略），路由权威来源 `backend/internal/web/httpRouter.go`。
+- **写操作被拒先看「存储源的路径权限」，不是看用户是不是 admin**：fbq 从某版起把文件写权限拆到每个存储源（`SourceFilePermissions`：view/download/modify/delete/create），`permissions.admin` 只管管理界面，`defaultPermissions` 默认只给 view+download，迁移时旧全局权限会被搬进 `backendScopes`（见 `backend/cmd/migrate.go` `normalizeUserScopesBeforeSQLite`）。查自己账号的权限：`GET /api/users?username=self`（任何登录用户都行，返回 `scopes[].permissions`）；查谁在什么时候做了什么：`GET /api/tools/activity?eventType=move,delete&from=&to=`（只记 fbq 自己 API 上的操作，别的程序直接改文件它不记）。全部失败时服务端返回 **HTTP 500 + 同一份 `{succeeded,failed}`**，`failed[].message` 才是原因（`user is not allowed to modify` 这类），别把状态码当结论。
+
+## Aria2（JSON-RPC 客户端）
+
+- **端点**：`normalizeFromService` 会给 URL 末尾补 `/jsonrpc`；`secret` 必须 `.trim()`（粘贴带的尾空格 → `token:xxx␠` → 服务端只回 `Unauthorized`）。
+- **错误在 body 里，不在状态码里**：aria2 出错是 **HTTP 400/500 + JSON-RPC error 体**（`{"error":{"code":1,"message":"Unauthorized"}}`）。所以 `call()` 先 `res.text()` 再 `JSON.parse`，有 `error` 就按它报错（并翻成人话），不能 `if (!res.ok) throw new Error('HTTP 400')` —— 那样真实原因（密码不对 / 方法不存在）就被埋了。
+- **必须有超时**：`call()` 用 `AbortController` 8s。RN 的 fetch 不带超时时，「TCP 连上但对方不应答」会永远挂着，`initWithService` 的 `await aria2Ping()` 不返回就永远不会 `setError` —— 界面表现就是**永远转圈、也不报错**。（这次就是这样：反代 6800 那条规则没把 `/jsonrpc` 转给 aria2，Lucky 自己回了 404 页，raw socket 才看得见。）
+- **`tellStopped` 的体积是坑**：它的每一项带 `files`，而 `files.uris` 会把同一个带 sign 的 URL 重复多次 → 实测每条 ≈5.3 KB。`tellStopped(0,1024)` = **5.4 MB**（PC 直连 4.8s），`tellStopped(0,25)` = 132 KB，**不带 `files` 的 25 条只要 5 KB**。所以：① 用 key 白名单（`tellStopped(token, offset, num, keys)` / `tellWaiting(token,0,n,keys)` / `tellActive(keys)`），keys 里必须留 `files`（文件名、「重试」的链接都在里面）；② 已完成**分页**（`STOPPED_PAGE=20`）；③ 只有切到「已完成」tab 才取第一页，不参与轮询。
+- **aria2 按 FIFO（最旧在前）返回 stopped**，要显示最新的：第一页取 `offset = numStopped - PAGE`，再把返回的数组 `reverse()`；「上拉更多」= 继续往前取窗口。
+- **计数用服务端的**：tab 上的数字和顶部统计都取 `getGlobalStat` 的 `numActive/numWaiting/numStopped`（`numStopped` 含 complete/error/removed，`numStoppedTotal` 是历史总数）。用本地数组长度会出现「上方统计 1000、tab 显示 (0)」这种看着像 bug 的样子。
+- **轮询不能重叠**：store 里 `loadInFlight` 标志 + `AUTO_REFRESH_MS = 3000`（原来 1s 一轮，每轮压一条几 MB 的请求，互相挤死，数据一阵有一阵没）。某一项失败时保留上一次的数据，别把列表刷空。
+- **排查手段**：PC 能连用户家的公网域名，直接 POST JSON-RPC 最快（`aria2.getVersion` + `token:xxx`；PowerShell 里 JSON 引号容易写错，出现 `{"code":-32700,"message":"Parse error."}` 基本就是自己拼错了 body）。证书是公网 CA 的，`Invoke-RestMethod` 能直连。
 
 ## Service page conventions (drawer + screen + store)
 
