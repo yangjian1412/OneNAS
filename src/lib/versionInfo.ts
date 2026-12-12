@@ -131,8 +131,9 @@ export const SERVICE_VERSIONS: ServiceVersionInfo[] = [
   {
     key: 'aria2',
     name: 'Aria2',
-    version: '1.0.1',
+    version: '1.0.2',
     entries: [
+      { version: '1.0.2', items: ['修复打开页面就一直转圈：已完成列表改成按需分页读取', '连接失败会给明确原因（RPC 密码不对 / 地址不是 JSON-RPC / 无响应超时），不再只是转圈', '三个标签的数量改用服务端统计，与上方数据一致'] },
       { version: '1.0.1', items: ['支持磁力链接与种子下载（纯下载模式，不做种）'] },
       { version: '1.0.0', items: ['上线 Aria2：任务列表、新建下载、任务管理'] },
     ],
