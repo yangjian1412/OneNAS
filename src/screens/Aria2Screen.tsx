@@ -29,6 +29,20 @@ function formatSpeed(bps: string | number): string {
   return `${formatBytes(bps)}/s`
 }
 
+// aria2 的 stopped 结果里混着三种：真的下载完成、出错、被移除。
+// 完成的不标（否则每张卡都挂个「已完成」噪音），只把失败的标出来。
+// 注意 aria2 的 RPC 不返回任务的完成时间，所以这里没有时间可显示。
+function stoppedStatusLabel(task: Aria2Task): string {
+  const code = (task.errorCode || '').trim()
+  switch (task.status) {
+    case 'error': return code && code !== '0' ? `出错 #${code}` : '出错'
+    case 'removed': return '已移除'
+    case 'paused': return '已暂停'
+    case 'waiting': return '等待中'
+    default: return ''
+  }
+}
+
 function parseSpeedToBytes(s: string): number {
   const t = s.trim().toUpperCase()
   const m = t.match(/^([\d.]+)\s*([KMGT]?B?)\/?S?$/)
@@ -67,8 +81,9 @@ export default function Aria2Screen({ service, onRequestClose }: Props) {
   const {
     server, version, globalStat, globalOption,
     active, waiting, stopped, waitingHasMore, loadingPage,
+    stoppedHasMore, stoppedLoaded, loadingStopped,
     isLoading, error,
-    loadHome, refresh, loadWaitingPage,
+    loadHome, refresh, loadWaitingPage, loadStoppedPage,
     pause, unpause, remove, forceRemove, addUri,
     loadGlobalOption, saveGlobalOption,
     initWithService, autoRefresh, setAutoRefresh,
@@ -122,8 +137,25 @@ export default function Aria2Screen({ service, onRequestClose }: Props) {
   }, [addUrls, addUri])
 
   const tasks = tab === 'active' ? active : tab === 'waiting' ? waiting : stopped
-const hasMore = tab === 'waiting' ? waitingHasMore : false
-const onLoadMore = tab === 'waiting' ? loadWaitingPage : null
+  // tab 上的数字用服务端计数（aria2 的 numStopped 是停止/失败/已完成的结果总数），
+  // 已完成列表本身是分页取的，用本地长度计数会变成 (0) 而上方统计是 1000，看着像 bug
+  const counts = {
+    active: Number(globalStat?.numActive) || active.length,
+    waiting: Number(globalStat?.numWaiting) || waiting.length,
+    stopped: Number(globalStat?.numStopped) || stopped.length,
+  }
+  const hasMore = tab === 'waiting' ? waitingHasMore : tab === 'stopped' ? stoppedHasMore : false
+  const onLoadMore: (() => Promise<void>) | null = tab === 'waiting'
+    ? () => loadWaitingPage()
+    : tab === 'stopped'
+      ? () => loadStoppedPage(false)
+      : null
+
+  const openTab = (k: Tab) => {
+    setTab(k)
+    // 已完成是整轮里最重的一项，只在真的要看它的时候取第一页
+    if (k === 'stopped' && !stoppedLoaded) void loadStoppedPage(true)
+  }
 
   if (!server) {
     return (
@@ -148,7 +180,10 @@ const onLoadMore = tab === 'waiting' ? loadWaitingPage : null
         onMenuPress={() => setDrawerOpen(true)}
         autoRefresh={autoRefresh}
         setAutoRefresh={setAutoRefresh}
-        onRefresh={() => { void refresh() }}
+        onRefresh={() => {
+          void refresh()
+          if (tab === 'stopped') void loadStoppedPage(true)
+        }}
       />
 
       {globalStat ? (
@@ -163,9 +198,9 @@ const onLoadMore = tab === 'waiting' ? loadWaitingPage : null
 
       <View style={[styles.tabRow, { backgroundColor: t.card, borderBottomColor: t.border }]}>
         {(['active', 'waiting', 'stopped'] as Tab[]).map((k) => (
-          <TouchableOpacity key={k} style={[styles.tab, tab === k && { borderBottomColor: t.primary }]} onPress={() => setTab(k)}>
+          <TouchableOpacity key={k} style={[styles.tab, tab === k && { borderBottomColor: t.primary }]} onPress={() => openTab(k)}>
             <Text style={[styles.tabText, { color: tab === k ? t.primary : t.textMuted }]}>
-              {k === 'active' ? `下载中 (${active.length})` : k === 'waiting' ? `等待 (${waiting.length})` : `已完成 (${stopped.length})`}
+              {k === 'active' ? `下载中 (${counts.active})` : k === 'waiting' ? `等待 (${counts.waiting})` : `已完成 (${counts.stopped})`}
             </Text>
           </TouchableOpacity>
         ))}
@@ -184,16 +219,18 @@ const onLoadMore = tab === 'waiting' ? loadWaitingPage : null
         onEndReached={onLoadMore ? () => { void onLoadMore() } : undefined}
         onEndReachedThreshold={0.4}
         ListEmptyComponent={
-          !hasLoadedOnce.current && isLoading ? (
+          (!hasLoadedOnce.current && isLoading) || loadingStopped ? (
             <View style={styles.center}><ActivityIndicator size="large" color={t.primary} /></View>
           ) : (
             <Text style={[styles.empty, { color: t.textMuted }]}>
-              {tab === 'active' ? '无正在下载的任务' : tab === 'waiting' ? '无等待中的任务' : '无已完成/失败的任务'}
+              {tab === 'active' ? '无正在下载的任务'
+                : tab === 'waiting' ? '无等待中的任务'
+                : counts.stopped > 0 ? '正在读取已完成的记录…' : '无已完成/失败的任务'}
             </Text>
           )
         }
         ListFooterComponent={
-          loadingPage ? (
+          loadingPage || loadingStopped ? (
             <View style={styles.footer}><ActivityIndicator color={t.primary} /></View>
           ) : hasMore ? null : tasks.length > 0 ? (
             <Text style={[styles.footerText, { color: t.textMuted }]}>— 已加载全部 —</Text>
@@ -312,7 +349,9 @@ function TaskRow({ task, tab, t, onPause, onUnpause, onRemove, onForceRemove, on
   const isFetchingMeta = isBt && total === 0
   const isPaused = task.status === 'paused'
   const isActive = tab === 'active'
+  const isStopped = tab === 'stopped'
   const isError = task.status === 'error' || task.status === 'removed'
+  const statusLabel = isStopped ? stoppedStatusLabel(task) : ''
   const connections = Number(task.connections) || 0
   const seeders = Number(task.numSeeders) || 0
   const upload = Number(task.uploadLength) || 0
@@ -324,6 +363,9 @@ function TaskRow({ task, tab, t, onPause, onUnpause, onRemove, onForceRemove, on
       <View style={styles.taskHeader}>
         {isError ? <Icon name="alertCircle" size={16} color={t.danger} style={{ marginRight: 6 }} /> : null}
         <Text style={[styles.taskName, { color: t.text, flex: 1 }]} numberOfLines={2}>{fileName(task)}</Text>
+        {statusLabel ? (
+          <Text style={[styles.badge, { color: isError ? t.danger : t.textMuted }]}>{statusLabel}</Text>
+        ) : null}
       </View>
       <View style={[styles.progressBg, { backgroundColor: t.border }]}>
         {isFetchingMeta ? (
@@ -333,11 +375,9 @@ function TaskRow({ task, tab, t, onPause, onUnpause, onRemove, onForceRemove, on
         )}
       </View>
       <View style={styles.taskMeta}>
-        {isFetchingMeta ? (
-          <Text style={[styles.metaText, { color: t.textMuted }]}>正在获取元数据…</Text>
-        ) : (
-          <Text style={[styles.metaText, { color: t.textMuted }]}>{formatBytes(done)} / {formatBytes(total)}</Text>
-        )}
+        <Text style={[styles.metaText, { color: t.textMuted }]}>
+          {isFetchingMeta ? '正在获取元数据…' : `${formatBytes(done)} / ${formatBytes(total)}`}
+        </Text>
         {Number(task.downloadSpeed) > 0 ? <Text style={[styles.metaText, { color: t.textMuted }]}>{formatSpeed(task.downloadSpeed)}</Text> : null}
       </View>
       {isBt ? (
@@ -361,7 +401,8 @@ function TaskRow({ task, tab, t, onPause, onUnpause, onRemove, onForceRemove, on
         <TouchableOpacity onPress={onRemove} style={[styles.btn, { backgroundColor: t.border }]}><Text style={[styles.btnText, { color: t.text }]}>删除</Text></TouchableOpacity>
         {isError && !isBt ? (
           <TouchableOpacity onPress={onRetry} style={[styles.btn, { backgroundColor: t.primary }]}><Text style={[styles.btnText, { color: '#fff' }]}>重试</Text></TouchableOpacity>
-        ) : (
+        ) : isStopped ? null : (
+          // 已停止/已完成的条目上 forceRemove 没有意义（aria2 只会报错），能做的只有把结果删掉
           <TouchableOpacity onPress={onForceRemove} style={[styles.btn, { backgroundColor: t.border }]}><Text style={[styles.btnText, { color: t.danger }]}>强制删除</Text></TouchableOpacity>
         )}
       </View>
@@ -473,6 +514,7 @@ const styles = StyleSheet.create({
   taskCard: { padding: 12, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, marginBottom: 10 },
   taskHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
   taskName: { fontSize: 14, fontWeight: '600' },
+  badge: { fontSize: 11, fontWeight: '700', marginLeft: 8 },
   progressBg: { height: 6, borderRadius: 3, overflow: 'hidden' },
   progressFill: { height: 6 },
   taskMeta: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 6, gap: 12 },

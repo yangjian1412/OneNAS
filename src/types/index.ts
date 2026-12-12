@@ -959,6 +959,7 @@ export interface Aria2GlobalStat {
   numActive: string
   numWaiting: string
   numStopped: string
+  numStoppedTotal?: string
 }
 
 export interface Aria2Version {
