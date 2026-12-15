@@ -415,27 +415,67 @@ export default function FileScreen() {
   }
 
   const submitPicker = async (dstPath: string) => {
-    if (!selectedServer || !token) return
+    if (!selectedServer || !token || actionLoading) return
     const targets = selectedItems()
     if (!targets.length) { setPickerOpen(false); return }
     setActionLoading(true)
+    const failTitle = pickerMode === 'copy' ? '复制失败' : '移动失败'
     const normalizedDst = dstPath.endsWith('/') ? dstPath.slice(0, -1) : dstPath
-    const results = await Promise.all(targets.map((target) => {
+    const dstOf = (target: FileItem) => {
       const targetName = target.path.split('/').filter(Boolean).pop() ?? ''
       // FileBrowser API 与 WebDAV 的 copy/move 都要求 destination 是**完整路径**（含目标文件名/文件夹名）
       // WebDAV 对目录目标需要尾斜杠，避免 mod_dav 301 降级丢 Authorization
-      const fullDst = target.isDirectory
+      return target.isDirectory
         ? `${normalizedDst}/${targetName}/`
         : `${normalizedDst}/${targetName}`
-      return pickerMode === 'copy'
-        ? fmCopy(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer, fbqServer)
-        : fmRename(selectedServer!, token!, target.path, fullDst, fileBackend, webdavServer, fbqServer)
-    }))
-    const failed = results.find((r) => !r.ok)
+    }
+    const run = (list: FileItem[], opts?: { overwrite?: boolean; rename?: boolean }) => Promise.all(list.map((target) => (
+      pickerMode === 'copy'
+        ? fmCopy(selectedServer!, token!, target.path, dstOf(target), fileBackend, webdavServer, fbqServer, opts)
+        : fmRename(selectedServer!, token!, target.path, dstOf(target), fileBackend, webdavServer, fbqServer, opts)
+    )))
+    const finish = async (results: { ok: boolean; error?: string; conflict?: boolean }[]) => {
+      const failed = results.find((r) => !r.ok)
+      // 失败也刷新目录：服务端可能其实已经做完了（双击发了两次 / 网络断开），
+      // 不刷新的话「实际移动了、列表还是旧的」
+      await loadDir(currentPath)
+      if (!failed) { cancelSelection(); return }
+      if (failed.conflict) { promptConflict(failed.error); return }
+      Alert.alert(failTitle, failed.error ?? '未知错误')
+    }
+    // 重名冲突照网页端问用户：自动重命名 = 服务端 addVersionSuffix（名字(1)）；
+    // 覆盖 = 先删掉旧目标再发（服务端 os.Rename 不认 overwrite，目录同名照样 file exists）
+    const promptConflict = (message?: string) => {
+      Alert.alert('目标已有同名项', message ?? '', [
+        { text: '自动重命名', onPress: () => void applyChoice({ rename: true }) },
+        { text: '覆盖', onPress: () => void applyChoice({ overwrite: true }, true) },
+        { text: '取消', style: 'cancel' },
+      ])
+    }
+    const applyChoice = async (opts: { overwrite?: boolean; rename?: boolean }, deleteFirst = false) => {
+      setPickerOpen(false)
+      if (deleteFirst && fileBackend === 'fbq' && fbqServer) {
+        for (const target of targets) await fbq.deleteResource(fbqServer, dstOf(target))
+      }
+      const results = await run(targets, opts)
+      setActionLoading(false)
+      await finish(results)
+    }
+    // 预检重名（网页端 checkConflict 同语义：发送前拿目标目录的现有名单比对）。
+    // 必须预检：文件 → 已存在文件时服务端 os.Rename 直接覆盖（200），
+    // 不先问的话就是「一声不吭把旧文件盖掉」。
+    const listing = await fmListDir(selectedServer, token, normalizedDst, fileBackend, webdavServer, fbqServer)
+    const existing = new Set(((listing.ok ? listing.files : undefined) ?? []).map((f) => f.name))
+    const clash = targets.filter((target) => existing.has(target.name))
+    if (clash.length) {
+      setActionLoading(false)
+      promptConflict(clash.map((t) => t.name).join('、'))
+      return
+    }
+    const results = await run(targets)
     setActionLoading(false)
     setPickerOpen(false)
-    if (failed) Alert.alert(pickerMode === 'copy' ? '复制失败' : '移动失败', failed.error ?? '未知错误')
-    else { cancelSelection(); await loadDir(currentPath) }
+    await finish(results)
   }
 
   const toggleSelection = (item: FileItem) => {
@@ -495,21 +535,52 @@ export default function FileScreen() {
   const submitEdit = async () => {
     if (!selectedServer || !token || !editMode || !editText.trim()) return
     setActionLoading(true)
-    let result: { ok: boolean; error?: string }
+    let result: { ok: boolean; error?: string; conflict?: boolean }
     if (editMode === 'folder') result = await fmMkdir(selectedServer, token, remotePath(editText.trim()), fileBackend, webdavServer, fbqServer)
     else if (editMode === 'rename') {
       const target = selectedItems()[0]
       if (!target) result = { ok: false, error: '未选择文件' }
       else {
         const parent = target.path.split('/').filter(Boolean).slice(0, -1).join('/')
-        result = await fmRename(selectedServer, token, target.path, `/${parent ? `${parent}/` : ''}${editText.trim()}`, fileBackend, webdavServer, fbqServer)
+        const newName = editText.trim()
+        // 预检重名：当前目录的名单就在 files 里。文件 → 已存在文件服务端会直接覆盖（200），
+        // 不先问的话就是「一声不吭把旧文件盖掉」
+        if (files.some((f) => f.name === newName && f.path !== target.path)) {
+          result = { ok: false, error: '目标已有同名项', conflict: true }
+        } else {
+          result = await fmRename(selectedServer, token, target.path, `/${parent ? `${parent}/` : ''}${newName}`, fileBackend, webdavServer, fbqServer)
+        }
       }
     } else {
       result = { ok: false, error: '请使用目录选择器' }
     }
     setActionLoading(false)
-    if (!result.ok) Alert.alert('操作失败', result.error ?? '未知错误')
-    else { setEditMode(null); cancelSelection(); loadDir(currentPath) }
+    if (!result.ok) {
+      // 失败也刷新：服务端可能其实已经做完了
+      await loadDir(currentPath)
+      if (result.conflict && editMode === 'rename') {
+        const target = selectedItems()[0]
+        const newDst = target
+          ? `/${(() => { const parent = target.path.split('/').filter(Boolean).slice(0, -1).join('/'); return parent ? `${parent}/` : '' })()}${editText.trim()}`
+          : ''
+        Alert.alert('目标已有同名项', result.error ?? '', [
+          { text: '自动重命名', onPress: () => void (target && fmRename(selectedServer, token, target.path, newDst, fileBackend, webdavServer, fbqServer, { rename: true })).then((r) => { if (!r.ok) Alert.alert('操作失败', r.error ?? '未知错误'); void loadDir(currentPath) }) },
+          { text: '覆盖', onPress: () => void (async () => {
+              if (target && fileBackend === 'fbq' && fbqServer) await fbq.deleteResource(fbqServer, newDst)
+              if (target) {
+                const r = await fmRename(selectedServer, token, target.path, newDst, fileBackend, webdavServer, fbqServer, { overwrite: true })
+                if (!r.ok) Alert.alert('操作失败', r.error ?? '未知错误')
+              }
+              await loadDir(currentPath)
+            })() },
+          { text: '取消', style: 'cancel' },
+        ])
+        return
+      }
+      Alert.alert('操作失败', result.error ?? '未知错误')
+      return
+    }
+    setEditMode(null); cancelSelection(); loadDir(currentPath)
   }
 
   const upload = async () => {
@@ -845,9 +916,6 @@ export default function FileScreen() {
         ListEmptyComponent={!loading ? (
           <View style={styles.center}>
             <Text style={[styles.emptySub, { color: t.textMuted }]}>空文件夹</Text>
-            {fileBackend === 'fbq' && !error && fbq.lastListSummary() ? (
-              <Text selectable style={[styles.emptyDebug, { color: t.textMuted }]}>{fbq.lastListSummary()}</Text>
-            ) : null}
           </View>
         ) : null}
       />
@@ -955,6 +1023,7 @@ export default function FileScreen() {
         }}
         onConfirm={submitPicker}
         onClose={closePicker}
+        busy={actionLoading}
       />
       {activeService && (
         <ActiveServiceView
@@ -1441,8 +1510,6 @@ const styles = StyleSheet.create({
   container: { flex: 1 }, withServiceBar: { paddingTop: 96 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   emptyIcon: { fontSize: 40, marginBottom: 12 }, emptyTitle: { fontSize: 16, fontWeight: '600' }, emptySub: { fontSize: 13, textAlign: 'center', marginTop: 4 },
-  // fbq 空目录时把「问了哪个源、服务端怎么答」显示出来，便于核对存储源与路径
-  emptyDebug: { fontSize: 11, marginTop: 14, paddingHorizontal: 18, textAlign: 'left', opacity: 0.8 },
   header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { flex: 1, minWidth: 0, alignItems: 'center' }, headerTitleText: { fontSize: 17, fontWeight: '700' },
   searchBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, gap: 4 }, searchInput: { flex: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1 }, searchAction: { minWidth: 56, paddingHorizontal: 6, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' }, searchActionText: { fontSize: 14, fontWeight: '600' },
   pathRow: { paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth }, pathLabel: { fontSize: 12 },

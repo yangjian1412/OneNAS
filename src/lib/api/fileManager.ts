@@ -143,7 +143,7 @@ export async function removeFiles(server: ServerConfig | null, token: string, pa
   return allOk ? { ok: true } : { ok: false, error: '部分删除失败' }
 }
 
-export async function renameFile(server: ServerConfig | null, token: string, from: string, to: string, backend: FileBackend, webdavServer: WebDavConfig | null, fbqServer?: FBQConfig | null): Promise<{ ok: boolean; error?: string }> {
+export async function renameFile(server: ServerConfig | null, token: string, from: string, to: string, backend: FileBackend, webdavServer: WebDavConfig | null, fbqServer?: FBQConfig | null, opts?: fbq.FbqPatchOpts): Promise<{ ok: boolean; error?: string; conflict?: boolean }> {
   if (backend === 'webdav') {
     if (!webdavServer) return { ok: false, error: 'WebDAV 未配置' }
     const ok = await webDavMove(webdavServer, from, to)
@@ -152,13 +152,13 @@ export async function renameFile(server: ServerConfig | null, token: string, fro
   if (backend === 'fbq') {
     const cfg = requireFBQ(fbqServer)
     if (!cfg) return { ok: false, error: 'FileBrowser Quantum 未配置' }
-    return await fbq.renameResource(cfg, from, to)
+    return await fbq.renameResource(cfg, from, to, opts)
   }
   const r = await fbRenameResource(server!, token, from, to)
   return r.ok ? { ok: true } : { ok: false, error: (r as any).error }
 }
 
-export async function copyFile(server: ServerConfig | null, token: string, from: string, to: string, backend: FileBackend, webdavServer: WebDavConfig | null, fbqServer?: FBQConfig | null): Promise<{ ok: boolean; error?: string }> {
+export async function copyFile(server: ServerConfig | null, token: string, from: string, to: string, backend: FileBackend, webdavServer: WebDavConfig | null, fbqServer?: FBQConfig | null, opts?: fbq.FbqPatchOpts): Promise<{ ok: boolean; error?: string; conflict?: boolean }> {
   if (backend === 'webdav') {
     if (!webdavServer) return { ok: false, error: 'WebDAV 未配置' }
     const ok = await webDavCopy(webdavServer, from, to)
@@ -167,7 +167,7 @@ export async function copyFile(server: ServerConfig | null, token: string, from:
   if (backend === 'fbq') {
     const cfg = requireFBQ(fbqServer)
     if (!cfg) return { ok: false, error: 'FileBrowser Quantum 未配置' }
-    return await fbq.copyResource(cfg, from, to)
+    return await fbq.copyResource(cfg, from, to, opts)
   }
   const r = await fbCopyResource(server!, token, from, to)
   return r.ok ? { ok: true } : { ok: false, error: (r as any).error }

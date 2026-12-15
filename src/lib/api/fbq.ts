@@ -347,55 +347,120 @@ function parentDir(path: string): string {
   return parts.length ? `/${parts.join('/')}` : '/'
 }
 
+// fbq 的失败原因藏在 body 里，不在状态码里：全失败 = 500、部分成功 = 207，
+// 两种都带同一份 {succeeded,failed}（fbq 前端 resources.js 的 moveCopy 也是这么解析的 ——
+// 它专门绕开「非 2xx 就抛」的 fetchURL，为的就是能读到 500/207 的 body）。
+// 所以 patchAction 不走 request()，自己收响应再解析。
+const PATCH_ERROR_TEXT: Array<[RegExp, string]> = [
+  [/could not resolve source path/i, '服务端找不到这个路径（可能已被移动或删除）'],
+  [/could not run patch action/i, '服务端执行失败'],
+  [/access denied to (source|destination) path/i, '没有这个路径的写入权限'],
+  [/permission denied/i, '没有权限'],
+  [/file exists/i, '目标已有同名项'],
+  [/not a directory/i, '目标是文件，而移动的是目录'],
+  [/circular reference/i, '不能移动到它自己的子目录里'],
+  [/cannot move a file to itself/i, '目标就是它自己'],
+  [/destination directory does not exist/i, '目标目录不存在'],
+  [/invalid JSON body/i, '服务端没看懂请求'],
+  [/no operations performed/i, '没有执行任何操作'],
+]
+
+function translatePatchError(message: string): string {
+  for (const [re, text] of PATCH_ERROR_TEXT) if (re.test(message)) return text
+  return message || '操作失败'
+}
+
+// 冲突判定：目标已有同名项。服务端 os.Rename 不认 overwrite（resource.go 里 req.Overwrite
+// 只用于配额计算），目录撞名只有 rename:true（自动加 (1) 后缀）能过，所以 UI 要问用户。
+function isConflictMessage(message: string): boolean {
+  return /file exists|not a directory/i.test(message)
+}
+
+export interface FbqPatchOpts {
+  /** 目标已存在时覆盖（服务端只对文件真正覆盖；目录要先删旧目标，见 FileScreen） */
+  overwrite?: boolean
+  /** 目标已存在时自动重命名（名字(1)） */
+  rename?: boolean
+}
+
 // fbq 用 PATCH + JSON body 做 move/copy/rename，一次可以带多项，207 表示部分成功
 async function patchAction(
   cfg: FBQConfig,
   action: 'rename' | 'move' | 'copy',
   items: Array<{ fromPath: string; toPath: string; fromSource?: string; toSource?: string }>,
-): Promise<{ ok: boolean; error?: string }> {
+  opts: FbqPatchOpts = {},
+): Promise<{ ok: boolean; error?: string; conflict?: boolean }> {
+  const body = JSON.stringify({
+    action,
+    overwrite: !!opts.overwrite,
+    rename: !!opts.rename,
+    items: items.map((item) => ({
+      fromSource: item.fromSource ?? activeSource(cfg),
+      fromPath: item.fromPath,
+      toSource: item.toSource ?? activeSource(cfg),
+      toPath: item.toPath,
+    })),
+  })
   try {
-    const res = await requestJson<{ failed?: Array<{ message?: string; fromPath?: string; path?: string }> }>(
-      cfg,
-      'resources',
-      {},
-      {
+    const token = await accessToken(cfg)
+    const res = await fetchTimeout(apiUrl(cfg, 'resources'), {
+      method: 'PATCH',
+      headers: { ...authHeader(token), 'Content-Type': 'application/json' },
+      body,
+    })
+    if (res.status === 401 && !cfg.apiToken) {
+      session = null
+      const token2 = await accessToken(cfg, true)
+      const retry = await fetchTimeout(apiUrl(cfg, 'resources'), {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action,
-          overwrite: false,
-          rename: false,
-          items: items.map((item) => ({
-            fromSource: item.fromSource ?? activeSource(cfg),
-            fromPath: item.fromPath,
-            toSource: item.toSource ?? activeSource(cfg),
-            toPath: item.toPath,
-          })),
-        }),
-      },
-    )
-    // 207 = 部分成功（res.ok 仍为 true），failed[] 里是每项失败原因，必须报出来，
-    // 否则「改了一半」会被当成全部成功
-    const failed = res?.failed ?? []
-    if (failed.length > 0) {
-      const first = failed[0]
-      const where = first?.fromPath || first?.path
-      const more = failed.length > 1 ? `，另有 ${failed.length - 1} 项失败` : ''
-      return { ok: false, error: `${first?.message ?? '操作失败'}${where ? `（${where}）` : ''}${more}` }
+        headers: { ...authHeader(token2), 'Content-Type': 'application/json' },
+        body,
+      })
+      return parsePatchResponse(retry)
     }
-    return { ok: true }
+    return parsePatchResponse(res)
   } catch (err: any) {
-    return { ok: false, error: err?.message ?? '操作失败' }
+    // 网络层错误（RN fetch 的 Network request failed / AbortError）：操作可能已经在服务端完成，
+    // 别一口咬定失败 —— FileScreen 失败后也会刷新目录
+    console.log('[fbq] patchAction network error', action, err?.message)
+    return { ok: false, error: '没收到服务端回应（操作可能已完成），刷新看看' }
   }
 }
 
-export async function renameResource(cfg: FBQConfig, path: string, destination: string) {
-  const action = parentDir(path) === parentDir(destination) ? 'rename' : 'move'
-  return patchAction(cfg, action, [{ fromPath: path, toPath: destination }])
+async function parsePatchResponse(res: Response): Promise<{ ok: boolean; error?: string; conflict?: boolean }> {
+  const text = await res.text()
+  let payload: { succeeded?: unknown[]; failed?: Array<{ message?: string; fromPath?: string; path?: string }> } | null = null
+  try { payload = JSON.parse(text) } catch { /* 非 JSON 响应 */ }
+  const failed = payload?.failed ?? []
+  if (failed.length > 0) {
+    const first = failed[0]
+    const raw = first?.message ?? ''
+    const where = first?.fromPath || first?.path
+    const more = failed.length > 1 ? `，另有 ${failed.length - 1} 项失败` : ''
+    const succeeded = (payload?.succeeded ?? []).length
+    const prefix = succeeded > 0 ? `${succeeded} 项成功、` : ''
+    console.log('[fbq] patchAction failed', raw, text.slice(0, 300))
+    return {
+      ok: false,
+      error: `${prefix}${translatePatchError(raw)}${where ? `（${where}）` : ''}${more}`,
+      conflict: isConflictMessage(raw),
+    }
+  }
+  if (res.ok) return { ok: true }
+  // 非 2xx 且没有 failed[]：把 body 里的 message 翻出来
+  let detail = text
+  try { detail = (JSON.parse(text)?.message as string) ?? text } catch { /* 用原文 */ }
+  console.log('[fbq] patchAction http', res.status, detail.slice(0, 300))
+  return { ok: false, error: translatePatchError(detail) || `${res.status}` }
 }
 
-export async function copyResource(cfg: FBQConfig, path: string, destination: string) {
-  return patchAction(cfg, 'copy', [{ fromPath: path, toPath: destination }])
+export async function renameResource(cfg: FBQConfig, path: string, destination: string, opts?: FbqPatchOpts) {
+  const action = parentDir(path) === parentDir(destination) ? 'rename' : 'move'
+  return patchAction(cfg, action, [{ fromPath: path, toPath: destination }], opts)
+}
+
+export async function copyResource(cfg: FBQConfig, path: string, destination: string, opts?: FbqPatchOpts) {
+  return patchAction(cfg, 'copy', [{ fromPath: path, toPath: destination }], opts)
 }
 
 export async function uploadResource(cfg: FBQConfig, localUri: string, remotePath: string, source = activeSource(cfg)) {

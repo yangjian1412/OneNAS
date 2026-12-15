@@ -16,10 +16,13 @@ interface FolderPickerModalProps {
   sort: FolderSort
   onConfirm: (path: string) => void
   onClose: () => void
+  /** 确认请求进行中：禁用「使用当前目录」，避免双击发两次 PATCH
+   *  （第二次源已经移走 → could not resolve source path → 明明移成功了却弹失败） */
+  busy?: boolean
 }
 
 export default function FolderPickerModal({
-  visible, title, initialPath, listFolders, createFolder, excludePathPrefix, sort, onConfirm, onClose,
+  visible, title, initialPath, listFolders, createFolder, excludePathPrefix, sort, onConfirm, onClose, busy,
 }: FolderPickerModalProps) {
   const t = useTheme()
   const insets = useSafeAreaInsets()
@@ -198,9 +201,10 @@ export default function FolderPickerModal({
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => onConfirm(normalized === '' || normalized === '/' ? '/' : normalized)}
-            style={[styles.confirmBtn, { backgroundColor: t.primary }]}
+            disabled={busy}
+            style={[styles.confirmBtn, { backgroundColor: t.primary, opacity: busy ? 0.5 : 1 }]}
           >
-            <Text style={{ color: '#fff', fontWeight: '700' }}>使用当前目录</Text>
+            <Text style={{ color: '#fff', fontWeight: '700' }}>{busy ? '处理中...' : '使用当前目录'}</Text>
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
