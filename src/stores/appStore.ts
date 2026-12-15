@@ -22,6 +22,7 @@ interface PersistPayload {
   hideNasManagement: boolean
   hideTabLabels: boolean
   fileSort: FileSort
+  fileTopBarCollapsed: boolean
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
   fbqServer: FBQConfig | null
@@ -39,6 +40,7 @@ async function persist(s: AppState, extra?: Partial<PersistPayload>) {
     hideNasManagement: extra?.hideNasManagement ?? s.hideNasManagement,
     hideTabLabels: extra?.hideTabLabels ?? s.hideTabLabels,
     fileSort: extra?.fileSort ?? s.fileSort,
+    fileTopBarCollapsed: extra?.fileTopBarCollapsed ?? s.fileTopBarCollapsed,
     fileBackend: extra?.fileBackend ?? s.fileBackend,
     webdavServer: extra?.webdavServer !== undefined ? extra.webdavServer : s.webdavServer,
     fbqServer: extra?.fbqServer !== undefined ? extra.fbqServer : s.fbqServer,
@@ -91,6 +93,7 @@ export interface AppState {
   hideNasManagement: boolean
   hideTabLabels: boolean
   fileSort: FileSort
+  fileTopBarCollapsed: boolean
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
   fbqServer: FBQConfig | null
@@ -116,6 +119,7 @@ export interface AppState {
   setHideNasManagement: (hidden: boolean) => void
   setHideTabLabels: (hidden: boolean) => void
   setFileSort: (sort: FileSort) => void
+  setFileTopBarCollapsed: (collapsed: boolean) => void
   setFileBackend: (b: FileBackend) => void
   setWebDavServer: (cfg: WebDavConfig | null) => void
   setFBQServer: (cfg: FBQConfig | null) => void
@@ -141,6 +145,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   hideNasManagement: false,
   hideTabLabels: true,
   fileSort: { by: 'name', dir: 'asc' },
+  fileTopBarCollapsed: false,
   fileBackend: 'filebrowser',
   webdavServer: null,
   fbqServer: null,
@@ -164,6 +169,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const hideNasManagement = cfg.hideNasManagement ?? false
       const hideTabLabels = cfg.hideTabLabels ?? true
       const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
+      const fileTopBarCollapsed = cfg.fileTopBarCollapsed ?? false
       const fileBackend = cfg.fileBackend ?? 'filebrowser'
       const webdavServer = cfg.webdavServer ?? null
       const fbqServer = cfg.fbqServer ?? null
@@ -178,13 +184,14 @@ set({
         hideNasManagement,
         hideTabLabels,
         fileSort,
+        fileTopBarCollapsed,
         fileBackend,
         webdavServer,
         fbqServer,
         nasManagementBackend,
         portainerServer,
       })
-      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     } catch {
       set({ loaded: true })
     }
@@ -218,6 +225,7 @@ set({
   setHideNasManagement: (hideNasManagement) => { set({ hideNasManagement }); persist(get(), { hideNasManagement }) },
   setHideTabLabels: (hideTabLabels) => { set({ hideTabLabels }); persist(get(), { hideTabLabels }) },
   setFileSort: (fileSort) => { set({ fileSort }); persist(get(), { fileSort }) },
+  setFileTopBarCollapsed: (fileTopBarCollapsed) => { set({ fileTopBarCollapsed }); persist(get(), { fileTopBarCollapsed }) },
   setFileBackend: (fileBackend) => { set({ fileBackend }); persist(get(), { fileBackend }) },
   setWebDavServer: (webdavServer) => { set({ webdavServer }); persist(get(), { webdavServer }) },
   // fbq 客户端的模块态（登录票据 / 存储源）由 FileScreen 在挂载时同步，这里只存配置
@@ -261,13 +269,14 @@ set({
     const hideNasManagement = cfg.hideNasManagement ?? false
     const hideTabLabels = cfg.hideTabLabels ?? true
     const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
+    const fileTopBarCollapsed = cfg.fileTopBarCollapsed ?? false
     const fileBackend = cfg.fileBackend ?? 'filebrowser'
     const webdavServer = cfg.webdavServer ?? null
     const fbqServer = cfg.fbqServer ?? null
     const nasManagementBackend = cfg.nasManagementBackend ?? 'unraid'
     const portainerServer = cfg.portainerServer ?? null
-    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
-    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     return { ok: true }
   },
 
@@ -281,6 +290,7 @@ set({
       hideNasManagement: s.hideNasManagement,
       hideTabLabels: s.hideTabLabels,
       fileSort: s.fileSort,
+      fileTopBarCollapsed: s.fileTopBarCollapsed,
       fileBackend: s.fileBackend,
       webdavServer: s.webdavServer,
       fbqServer: s.fbqServer,

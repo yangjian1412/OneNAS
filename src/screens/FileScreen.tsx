@@ -99,6 +99,9 @@ export default function FileScreen() {
   const [detailsLoading, setDetailsLoading] = useState(false)
   const fileSort = useAppStore((s) => s.fileSort)
   const setFileSort = useAppStore((s) => s.setFileSort)
+  // 顶栏收起/展开（持久化，默认展开）：收起后隐藏存储源/路径/工具条三行，给文件列表腾空间
+  const topBarCollapsed = useAppStore((s) => s.fileTopBarCollapsed)
+  const setTopBarCollapsed = useAppStore((s) => s.setFileTopBarCollapsed)
   const downloadTasks = useAppStore((s) => s.downloads)
   const addDownload = useAppStore((s) => s.addDownload)
   const removeDownloadTask = useAppStore((s) => s.removeDownload)
@@ -768,8 +771,8 @@ export default function FileScreen() {
   // 未配置提示：FileBrowser / WebDAV / fbq 各自独立提示
   if (fileBackend === 'webdav' && !webdavServer) {
     return (
-      <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
-        <ServiceBar onServicePress={handleTopServicePress} />
+      <View style={[styles.container, topBarCollapsed ? undefined : styles.withServiceBar, { backgroundColor: t.bg }]}>
+        {!topBarCollapsed && <ServiceBar onServicePress={handleTopServicePress} />}
         <View style={styles.center}>
           <Icon name="filebrowser" size={56} />
           <Text style={[styles.emptyTitle, { color: t.text }]}>尚未配置 WebDAV</Text>
@@ -780,8 +783,8 @@ export default function FileScreen() {
   }
   if (fileBackend === 'fbq' && !fbqServer) {
     return (
-      <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
-        <ServiceBar onServicePress={handleTopServicePress} />
+      <View style={[styles.container, topBarCollapsed ? undefined : styles.withServiceBar, { backgroundColor: t.bg }]}>
+        {!topBarCollapsed && <ServiceBar onServicePress={handleTopServicePress} />}
         <View style={styles.center}>
           <Icon name="filebrowser" size={56} />
           <Text style={[styles.emptyTitle, { color: t.text }]}>尚未配置 FBQ</Text>
@@ -792,8 +795,8 @@ export default function FileScreen() {
   }
   if (fileBackend === 'filebrowser' && fbServers.length === 0) {
     return (
-      <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
-        <ServiceBar onServicePress={handleTopServicePress} />
+      <View style={[styles.container, topBarCollapsed ? undefined : styles.withServiceBar, { backgroundColor: t.bg }]}>
+        {!topBarCollapsed && <ServiceBar onServicePress={handleTopServicePress} />}
         <View style={styles.center}>
           <Icon name="filebrowser" size={56} />
           <Text style={[styles.emptyTitle, { color: t.text }]}>尚未配置 FileBrowser</Text>
@@ -807,8 +810,8 @@ export default function FileScreen() {
   const showBottomBar = multiSelect && hasSelection
 
   return (
-    <View style={[styles.container, styles.withServiceBar, { backgroundColor: t.bg }]}>
-      <ServiceBar onServicePress={handleTopServicePress} />
+    <View style={[styles.container, topBarCollapsed ? undefined : styles.withServiceBar, { backgroundColor: t.bg }]}>
+      {!topBarCollapsed && <ServiceBar onServicePress={handleTopServicePress} />}
       <View style={[styles.header, { backgroundColor: t.headerBg, borderBottomColor: t.border }]}>
         <TouchableOpacity style={styles.headerButton} onPress={parentPath} disabled={isAtRoot}>
           <Icon name="back" size={22} color={isAtRoot ? t.textMuted : t.primary} />
@@ -831,6 +834,15 @@ export default function FileScreen() {
         )}
         <TouchableOpacity style={styles.headerButton} onPress={() => selectedServer && loadDir(currentPath)}>
           <Icon name="refresh" size={22} color={t.primary} />
+        </TouchableOpacity>
+        {/* 居中收起把手：小箭头上箭头=收起、下箭头=展开，压在标题文字顶部（同底部抽屉的拖拽条语义）。
+            背景透明 —— 带底色会挡住「文件管理」几个字的顶部 */}
+        <TouchableOpacity
+          style={styles.collapseHandle}
+          onPress={() => setTopBarCollapsed(!topBarCollapsed)}
+          hitSlop={{ top: 8, bottom: 4, left: 16, right: 16 }}
+        >
+          <Icon name={topBarCollapsed ? 'chevronDown' : 'chevronUp'} size={16} color={t.textMuted} />
         </TouchableOpacity>
       </View>
       
@@ -1510,7 +1522,7 @@ const styles = StyleSheet.create({
   container: { flex: 1 }, withServiceBar: { paddingTop: 96 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   emptyIcon: { fontSize: 40, marginBottom: 12 }, emptyTitle: { fontSize: 16, fontWeight: '600' }, emptySub: { fontSize: 13, textAlign: 'center', marginTop: 4 },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { flex: 1, minWidth: 0, alignItems: 'center' }, headerTitleText: { fontSize: 17, fontWeight: '700' },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, collapseHandle: { position: 'absolute', top: 0, left: '50%', marginLeft: -22, width: 44, height: 20, alignItems: 'center', justifyContent: 'center', borderTopLeftRadius: 12, borderTopRightRadius: 12, zIndex: 1 }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { flex: 1, minWidth: 0, alignItems: 'center' }, headerTitleText: { fontSize: 17, fontWeight: '700' },
   searchBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, gap: 4 }, searchInput: { flex: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1 }, searchAction: { minWidth: 56, paddingHorizontal: 6, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' }, searchActionText: { fontSize: 14, fontWeight: '600' },
   pathRow: { paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth }, pathLabel: { fontSize: 12 },
   // fbq 多存储源切换器
