@@ -402,7 +402,7 @@ export default function FilePreviewModal({ visible, file, server, token, backend
               <DocPreviewViewer
                 url={fbq.previewUrl(fbqMedia.cfg, file.path)}
                 headers={authHeaders}
-                onFallback={(reason) => { setDocNote(`服务端预览不可用（${reason}）`); setDocMode('system') }}
+                onFallback={(reason) => { setDocNote(`服务端预览不可用（${docFallbackText(reason)}）`); setDocMode('system') }}
               />
             ) : file.size > 20 * 1024 * 1024 ? (
               <View style={styles.center}>
@@ -676,6 +676,31 @@ function usePlaybackHealth(player: unknown, url: string, handlers: PlaybackHealt
   }, [player, url])
 }
 
+// Media3/OkHttp 的英文错误串又长又底层（AeccRenderException / StreamResetException /
+// SocketTimeoutException…），翻成一句短话给用户看；原文留在小字第二行（可复制）。
+const PLAYBACK_ERROR_TEXT: Array<[RegExp, string]> = [
+  [/stream.*reset|streamresetexception|internal_error/i, '服务端把连接掐断了'],
+  [/sockettimeout|connecttimeout|timed?\s*out/i, '连接超时：服务端可能忙，或网络太慢'],
+  [/unknownhost|enetunreach|econnrefused|econnreset|socket|network/i, '网络连接失败，检查 Wi-Fi 和服务端地址'],
+  [/\b403\b/, '服务端拒绝（403），凭证可能过期了'],
+  [/\b404\b/, '服务端说没有这个文件（404）'],
+  [/unsupported|codec|decoder|exceededsystemresource/i, '格式或编码不支持，换下载直链试试'],
+]
+
+function playbackErrorText(raw: string): string {
+  for (const [re, text] of PLAYBACK_ERROR_TEXT) if (re.test(raw)) return text
+  return raw
+}
+
+// DocPreviewViewer 的 onFallback reason 同样翻一下（多数是 HTTP xxx / Network request failed）
+function docFallbackText(reason: string): string {
+  if (/HTTP 404/i.test(reason)) return '服务端没有渲染这一页'
+  const http = /HTTP (\d+)/.exec(reason)
+  if (http) return `服务端返回 ${http[1]}`
+  if (/图片数据读取失败/.test(reason)) return '渲染图读取失败'
+  return '网络请求失败'
+}
+
 // fbq 视频：字幕轨来自服务端（内嵌 + 外挂都能抽），转码会话只有 v2.2+ 有。
 // expo-video 不支持外挂字幕文件，所以这里解析 SRT/VTT 自己渲染一层。
 function VideoViewer({ url, headers, fbqMedia, viewToken, note, switchLabel, onSwitch, onSlow, onLoaded }: PlaybackHealthHandlers & {
@@ -830,7 +855,10 @@ function VideoViewer({ url, headers, fbqMedia, viewToken, note, switchLabel, onS
         ) : null}
         {playError ? (
           <View style={styles.playErrorBox}>
-            <Text selectable style={styles.playErrorText}>{`播放失败：${playError}`}</Text>
+            <Text selectable style={styles.playErrorText}>{`播放失败：${playbackErrorText(playError)}`}</Text>
+            {playbackErrorText(playError) !== playError ? (
+              <Text selectable style={styles.playErrorRaw}>{playError}</Text>
+            ) : null}
             <Text style={styles.playErrorHint}>
               {transcodeSupported ? '可以点下面的「转码播放」让服务端转成通用格式' : '也可以回文件页用「下载」存到手机里再播'}
             </Text>
@@ -1048,6 +1076,7 @@ const styles = StyleSheet.create({
   playErrorBox: { position: 'absolute', left: 18, right: 18, top: 18, backgroundColor: 'rgba(0,0,0,0.72)', borderRadius: 10, padding: 12, gap: 6 },
   playErrorText: { color: '#ffb4b4', fontSize: 13, lineHeight: 19 },
   playErrorHint: { color: '#999', fontSize: 12, lineHeight: 18 },
+  playErrorRaw: { color: '#777', fontSize: 11, lineHeight: 16 },
   audioContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 32 },
   audioPlayBtn: { width: 80, height: 80, borderRadius: 40, justifyContent: 'center', alignItems: 'center', marginVertical: 24 },
   
