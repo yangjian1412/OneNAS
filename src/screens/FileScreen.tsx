@@ -822,28 +822,33 @@ export default function FileScreen() {
         <View style={styles.headerTitle}>
           <Text style={[styles.headerTitleText, { color: t.text }]} numberOfLines={1}>{isSearchResults ? '搜索结果' : (currentPath === '/' ? '文件管理' : '文件')}</Text>
         </View>
-        {supportsFbFeatures && (
-          <TouchableOpacity style={styles.headerButton} onPress={() => { loadShares(); setShareManageOpen(true) }}>
-            <Icon name="shareManage" size={22} color={t.primary} />
+        {/* 右侧按钮组：marginLeft:auto 推到右边缘（标题已 absolute 出流，不推就全堆左边） */}
+        <View style={styles.headerRight}>
+          {supportsFbFeatures && (
+            <TouchableOpacity style={styles.headerButton} onPress={() => { loadShares(); setShareManageOpen(true) }}>
+              <Icon name="shareManage" size={22} color={t.primary} />
+            </TouchableOpacity>
+          )}
+          {supportsFbFeatures && (
+            <TouchableOpacity style={styles.headerButton} onPress={() => { setSearchQuery(''); setSearchError(null); setSearchCategory('all'); setSearchModalOpen(true) }}>
+              <Icon name="search" size={22} color={t.primary} />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity style={styles.headerButton} onPress={() => selectedServer && loadDir(currentPath)}>
+            <Icon name="refresh" size={22} color={t.primary} />
           </TouchableOpacity>
-        )}
-        {supportsFbFeatures && (
-          <TouchableOpacity style={styles.headerButton} onPress={() => { setSearchQuery(''); setSearchError(null); setSearchCategory('all'); setSearchModalOpen(true) }}>
-            <Icon name="search" size={22} color={t.primary} />
+        </View>
+        {/* 居中收起把手：与标题用同一套居中机制（absolute + left/right 0 + alignItems center），保证和「文件管理」同一条中轴线。
+            透明背景 —— 带底色会挡住字的顶部 */}
+        <View style={styles.collapseHandleWrap} pointerEvents="box-none">
+          <TouchableOpacity
+            style={styles.collapseHandle}
+            onPress={() => setTopBarCollapsed(!topBarCollapsed)}
+            hitSlop={{ top: 8, bottom: 4, left: 16, right: 16 }}
+          >
+            <Icon name={topBarCollapsed ? 'chevronDown' : 'chevronUp'} size={16} color={t.textMuted} />
           </TouchableOpacity>
-        )}
-        <TouchableOpacity style={styles.headerButton} onPress={() => selectedServer && loadDir(currentPath)}>
-          <Icon name="refresh" size={22} color={t.primary} />
-        </TouchableOpacity>
-        {/* 居中收起把手：小箭头上箭头=收起、下箭头=展开，压在标题文字顶部（同底部抽屉的拖拽条语义）。
-            背景透明 —— 带底色会挡住「文件管理」几个字的顶部 */}
-        <TouchableOpacity
-          style={styles.collapseHandle}
-          onPress={() => setTopBarCollapsed(!topBarCollapsed)}
-          hitSlop={{ top: 8, bottom: 4, left: 16, right: 16 }}
-        >
-          <Icon name={topBarCollapsed ? 'chevronDown' : 'chevronUp'} size={16} color={t.textMuted} />
-        </TouchableOpacity>
+        </View>
       </View>
       
       {!isSearchResults && supportsSourceSwitch && (
@@ -1522,7 +1527,7 @@ const styles = StyleSheet.create({
   container: { flex: 1 }, withServiceBar: { paddingTop: 96 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   emptyIcon: { fontSize: 40, marginBottom: 12 }, emptyTitle: { fontSize: 16, fontWeight: '600' }, emptySub: { fontSize: 13, textAlign: 'center', marginTop: 4 },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, collapseHandle: { position: 'absolute', top: 0, left: '50%', marginLeft: -22, width: 44, height: 20, alignItems: 'center', justifyContent: 'center', borderTopLeftRadius: 12, borderTopRightRadius: 12, zIndex: 1 }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { flex: 1, minWidth: 0, alignItems: 'center' }, headerTitleText: { fontSize: 17, fontWeight: '700' },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerRight: { flexDirection: 'row', marginLeft: 'auto' }, collapseHandleWrap: { position: 'absolute', left: 0, right: 0, top: 0, height: 20, alignItems: 'center', zIndex: 1 }, collapseHandle: { width: 44, height: 20, alignItems: 'center', justifyContent: 'center' }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 84 }, headerTitleText: { fontSize: 17, fontWeight: '700' },
   searchBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, gap: 4 }, searchInput: { flex: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1 }, searchAction: { minWidth: 56, paddingHorizontal: 6, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' }, searchActionText: { fontSize: 14, fontWeight: '600' },
   pathRow: { paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth }, pathLabel: { fontSize: 12 },
   // fbq 多存储源切换器
