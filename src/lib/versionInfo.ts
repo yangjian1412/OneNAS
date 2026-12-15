@@ -14,8 +14,9 @@ export const SERVICE_VERSIONS: ServiceVersionInfo[] = [
   {
     key: 'filebrowser',
     name: '文件管理',
-    version: '1.0.2',
+    version: '1.0.3',
     entries: [
+      { version: '1.0.3', items: ['顶栏可收起/展开：收起后隐藏存储源、路径与工具条，文件列表更大；状态会记住'] },
       { version: '1.0.2', items: ['文件详情与 MD5/SHA 校验和'] },
       { version: '1.0.1', items: ['全格式预览编辑：文本/代码/图片/HTML/音视频/PDF/Office，支持 GBK 编码'] },
       { version: '1.0.0', items: ['上线文件管理：目录浏览、搜索、ZIP 打包下载、下载管理'] },
