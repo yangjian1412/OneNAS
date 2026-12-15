@@ -145,6 +145,12 @@ VM mutations (`vm { start/stop/reboot/pause/resume/forceStop/reset }`) schema �
 - `formatFileSize()` and `formatDateTime()` helpers at module level
 - `commonParent()` utility for multi-file ZIP URL construction
 
+## FileScreen 顶栏收起/展开
+
+- 收起的对象是 **ServiceBar（顶部选择服务那条，absolute ~96px）**：收起时整条不渲染，且 `withServiceBar` 的 `paddingTop: 96` 一起去掉（App.tsx 外层有 SafeAreaView，不用补状态栏高度）；FileScreen 有 4 个渲染分支，**每处都要** `{!topBarCollapsed && <ServiceBar/>}` + 条件 paddingTop
+- 切换按钮是 **header 顶部居中的小把手**（`collapseHandle`：absolute top:0 + left:'50%'，44×20 上圆角，背景同 headerBg，压在标题文字顶部；上箭头=收起、下箭头=展开），语义同底部抽屉的拖拽条。不放 header 右侧 —— 那边已有 5-6 个图标按钮，窄屏挤。收起后 header 成为最顶上一条，↓ 把手是重新展开的唯一入口
+- 状态走 appStore `fileTopBarCollapsed` + `setFileTopBarCollapsed`（AsyncStorage 持久化，默认展开）—— 与 `fileSort` 同一套 persist 模式（PersistPayload / init / importConfig / exportConfig 四处都要带上）
+
 ## JS splash flow
 
 - **无 JS splash**：`App.tsx` mount 时直接渲染 `<TabNavigator />`，启动瞬间 RN 接管原生窗口
