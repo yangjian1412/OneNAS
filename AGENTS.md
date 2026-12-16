@@ -11,7 +11,7 @@ Read the exact versioned docs at https://docs.expo.dev/versions/v57.0.0/ before 
 - Builds via `gradlew.bat assembleDebug` in `android/`, output is `arm64-v8a` only (~52 MB)
 - For China installs, run `fix-android-env.ps1` after every `npm install` (BOM + Aliyun mirror patches)
 - Use Windows PowerShell 5.1 — `&&` chained commands don't work, use `cmd1; if ($?) { cmd2 }`
-- See [README](../README.md) and [NEXT-PLAN](NEXT-PLAN.md) for full context
+- See [README](../README.md)（中文）/ [README.en.md](../README.en.md)（English）for full context
 
 ## App identity
 
