@@ -14,6 +14,46 @@ export interface FileSort {
   dir: FileSortDir
 }
 
+// 文件页「本页选项」：移动/复制这类写操作的行为开关。
+// 默认值 = 这些功能上线前的行为（全不额外确认、不跳转、不提示），升级用户不会突然多弹框。
+// lastDst 不是偏好而是数据（每个后端/存储源记住上次移动目标），所以放在同一份持久化里，
+// 「恢复默认」不清它（见 FileScreen 的 reset 只写回上面几项）。
+export type MoveJumpMode = 'always' | 'never' | 'ask'
+export type ConflictMode = 'ask' | 'rename' | 'overwrite'
+export interface FileOpsPrefs {
+  confirmOps: boolean
+  afterMoveJump: MoveJumpMode
+  showSuccess: boolean
+  lastDstStart: boolean
+  conflictMode: ConflictMode
+  lastDst: Record<string, string>
+}
+
+export const DEFAULT_FILE_OPS_PREFS: FileOpsPrefs = {
+  confirmOps: false,
+  afterMoveJump: 'never',
+  showSuccess: false,
+  lastDstStart: false,
+  conflictMode: 'ask',
+  lastDst: {},
+}
+
+// 老配置里没有的字段按默认补齐（导入旧导出文件 / 升级后第一次读）
+function normalizeFileOpsPrefs(raw: any): FileOpsPrefs {
+  const d = DEFAULT_FILE_OPS_PREFS
+  if (!raw || typeof raw !== 'object') return { ...d, lastDst: {} }
+  const jump = raw.afterMoveJump
+  const conflict = raw.conflictMode
+  return {
+    confirmOps: typeof raw.confirmOps === 'boolean' ? raw.confirmOps : d.confirmOps,
+    afterMoveJump: jump === 'always' || jump === 'ask' || jump === 'never' ? jump : d.afterMoveJump,
+    showSuccess: typeof raw.showSuccess === 'boolean' ? raw.showSuccess : d.showSuccess,
+    lastDstStart: typeof raw.lastDstStart === 'boolean' ? raw.lastDstStart : d.lastDstStart,
+    conflictMode: conflict === 'rename' || conflict === 'overwrite' ? conflict : d.conflictMode,
+    lastDst: raw.lastDst && typeof raw.lastDst === 'object' ? raw.lastDst : {},
+  }
+}
+
 interface PersistPayload {
   servers: ServerConfig[]
   services: ServiceConfig[]
@@ -23,6 +63,7 @@ interface PersistPayload {
   hideTabLabels: boolean
   fileSort: FileSort
   fileTopBarCollapsed: boolean
+  fileOpsPrefs: FileOpsPrefs
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
   fbqServer: FBQConfig | null
@@ -41,6 +82,7 @@ async function persist(s: AppState, extra?: Partial<PersistPayload>) {
     hideTabLabels: extra?.hideTabLabels ?? s.hideTabLabels,
     fileSort: extra?.fileSort ?? s.fileSort,
     fileTopBarCollapsed: extra?.fileTopBarCollapsed ?? s.fileTopBarCollapsed,
+    fileOpsPrefs: extra?.fileOpsPrefs ?? s.fileOpsPrefs,
     fileBackend: extra?.fileBackend ?? s.fileBackend,
     webdavServer: extra?.webdavServer !== undefined ? extra.webdavServer : s.webdavServer,
     fbqServer: extra?.fbqServer !== undefined ? extra.fbqServer : s.fbqServer,
@@ -94,6 +136,7 @@ export interface AppState {
   hideTabLabels: boolean
   fileSort: FileSort
   fileTopBarCollapsed: boolean
+  fileOpsPrefs: FileOpsPrefs
   fileBackend: FileBackend
   webdavServer: WebDavConfig | null
   fbqServer: FBQConfig | null
@@ -120,6 +163,8 @@ export interface AppState {
   setHideTabLabels: (hidden: boolean) => void
   setFileSort: (sort: FileSort) => void
   setFileTopBarCollapsed: (collapsed: boolean) => void
+  setFileOpsPrefs: (partial: Partial<Omit<FileOpsPrefs, 'lastDst'>>) => void
+  setFileLastDst: (key: string, path: string) => void
   setFileBackend: (b: FileBackend) => void
   setWebDavServer: (cfg: WebDavConfig | null) => void
   setFBQServer: (cfg: FBQConfig | null) => void
@@ -146,6 +191,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   hideTabLabels: true,
   fileSort: { by: 'name', dir: 'asc' },
   fileTopBarCollapsed: false,
+  fileOpsPrefs: { ...DEFAULT_FILE_OPS_PREFS, lastDst: {} },
   fileBackend: 'filebrowser',
   webdavServer: null,
   fbqServer: null,
@@ -170,6 +216,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const hideTabLabels = cfg.hideTabLabels ?? true
       const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
       const fileTopBarCollapsed = cfg.fileTopBarCollapsed ?? false
+      const fileOpsPrefs = normalizeFileOpsPrefs(cfg.fileOpsPrefs)
       const fileBackend = cfg.fileBackend ?? 'filebrowser'
       const webdavServer = cfg.webdavServer ?? null
       const fbqServer = cfg.fbqServer ?? null
@@ -185,13 +232,14 @@ set({
         hideTabLabels,
         fileSort,
         fileTopBarCollapsed,
+        fileOpsPrefs,
         fileBackend,
         webdavServer,
         fbqServer,
         nasManagementBackend,
         portainerServer,
       })
-      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+      void persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileOpsPrefs, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     } catch {
       set({ loaded: true })
     }
@@ -226,6 +274,18 @@ set({
   setHideTabLabels: (hideTabLabels) => { set({ hideTabLabels }); persist(get(), { hideTabLabels }) },
   setFileSort: (fileSort) => { set({ fileSort }); persist(get(), { fileSort }) },
   setFileTopBarCollapsed: (fileTopBarCollapsed) => { set({ fileTopBarCollapsed }); persist(get(), { fileTopBarCollapsed }) },
+  // 只接受偏好部分的局部更新，lastDst（上次目标目录）由 setFileLastDst 单独维护，
+  // 所以「恢复默认」传偏好项时不会把已记住的目录一起清掉。
+  setFileOpsPrefs: (partial) => {
+    const fileOpsPrefs = { ...get().fileOpsPrefs, ...partial }
+    set({ fileOpsPrefs })
+    persist(get(), { fileOpsPrefs })
+  },
+  setFileLastDst: (key, path) => {
+    const fileOpsPrefs = { ...get().fileOpsPrefs, lastDst: { ...get().fileOpsPrefs.lastDst, [key]: path } }
+    set({ fileOpsPrefs })
+    persist(get(), { fileOpsPrefs })
+  },
   setFileBackend: (fileBackend) => { set({ fileBackend }); persist(get(), { fileBackend }) },
   setWebDavServer: (webdavServer) => { set({ webdavServer }); persist(get(), { webdavServer }) },
   // fbq 客户端的模块态（登录票据 / 存储源）由 FileScreen 在挂载时同步，这里只存配置
@@ -270,13 +330,14 @@ set({
     const hideTabLabels = cfg.hideTabLabels ?? true
     const fileSort = cfg.fileSort ?? { by: 'name', dir: 'asc' }
     const fileTopBarCollapsed = cfg.fileTopBarCollapsed ?? false
+    const fileOpsPrefs = normalizeFileOpsPrefs(cfg.fileOpsPrefs)
     const fileBackend = cfg.fileBackend ?? 'filebrowser'
     const webdavServer = cfg.webdavServer ?? null
     const fbqServer = cfg.fbqServer ?? null
     const nasManagementBackend = cfg.nasManagementBackend ?? 'unraid'
     const portainerServer = cfg.portainerServer ?? null
-    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
-    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+    set({ servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileOpsPrefs, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
+    await persist(get(), { servers, services, typeOrder, theme, hideNasManagement, hideTabLabels, fileSort, fileTopBarCollapsed, fileOpsPrefs, fileBackend, webdavServer, fbqServer, nasManagementBackend, portainerServer })
     return { ok: true }
   },
 
@@ -291,6 +352,7 @@ set({
       hideTabLabels: s.hideTabLabels,
       fileSort: s.fileSort,
       fileTopBarCollapsed: s.fileTopBarCollapsed,
+      fileOpsPrefs: s.fileOpsPrefs,
       fileBackend: s.fileBackend,
       webdavServer: s.webdavServer,
       fbqServer: s.fbqServer,

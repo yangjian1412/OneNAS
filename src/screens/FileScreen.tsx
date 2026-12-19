@@ -1,8 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { View, Text, FlatList, TextInput, TouchableOpacity, ActivityIndicator, Alert, Modal, Animated, BackHandler, AppState, StyleSheet, Platform, StatusBar, Dimensions, KeyboardAvoidingView, ScrollView } from 'react-native'
+import { View, Text, FlatList, TextInput, TouchableOpacity, ActivityIndicator, Alert, Modal, Animated, BackHandler, AppState, StyleSheet, Platform, StatusBar, Dimensions, KeyboardAvoidingView, ScrollView, Switch } from 'react-native'
 import * as DocumentPicker from 'expo-document-picker'
 import { useIsFocused, useNavigation } from '@react-navigation/native'
-import { useAppStore, FileSortBy, FileSortDir } from '@/stores/appStore'
+import { useAppStore, FileSortBy, FileSortDir, DEFAULT_FILE_OPS_PREFS, MoveJumpMode, ConflictMode } from '@/stores/appStore'
 import { ServerConfig, FileItem, ServiceConfig, ShareInfo, FileBackend, FBQConfig } from '@/types'
 import { login, listFiles, createFolder, deleteResource, renameResource, copyResource, uploadResource, getShares, createShare, deleteShare, getResourceInfo, getFileChecksum, ResourceInfo } from '@/lib/api/filebrowser'
 import { connectFileManager, webDavToServer, fbqToServer, listDir as fmListDir, mkdir as fmMkdir, removeFiles as fmRemoveFiles, renameFile as fmRename, copyFile as fmCopy, uploadFile as fmUpload, searchFilesStream as fmSearchStream, getShares as fmGetShares, createShare as fmCreateShare, deleteShare as fmDeleteShare, getResourceInfo as fmGetResourceInfo, getFileChecksum as fmGetChecksum } from '@/lib/api/fileManager'
@@ -102,6 +102,12 @@ export default function FileScreen() {
   // 顶栏收起/展开（持久化，默认展开）：收起后隐藏存储源/路径/工具条三行，给文件列表腾空间
   const topBarCollapsed = useAppStore((s) => s.fileTopBarCollapsed)
   const setTopBarCollapsed = useAppStore((s) => s.setFileTopBarCollapsed)
+  // 本页选项（移动/复制这类写操作的行为开关，AsyncStorage 持久化）。
+  // 默认值 = 这套开关上线前的行为（不额外确认、不跳转、不提示），老用户升级后不会有变化。
+  const fileOps = useAppStore((s) => s.fileOpsPrefs)
+  const setFileOps = useAppStore((s) => s.setFileOpsPrefs)
+  const setFileLastDst = useAppStore((s) => s.setFileLastDst)
+  const [opsSheetOpen, setOpsSheetOpen] = useState(false)
   const downloadTasks = useAppStore((s) => s.downloads)
   const addDownload = useAppStore((s) => s.addDownload)
   const removeDownloadTask = useAppStore((s) => s.removeDownload)
@@ -189,13 +195,14 @@ export default function FileScreen() {
     return () => sub.remove()
   }, [checkStorage])
 
-  const showToast = (msg?: string) => {
+  // ms 默认 1500（「再按一次退出」那种短提示）；带路径的成功提示要给时间读完，调用处传 2600
+  const showToast = (msg?: string, ms = 1500) => {
     if (msg) setToastMsg(msg)
     Animated.timing(toastAnim, { toValue: 1, duration: 160, useNativeDriver: true }).start()
     if (toastTimer.current) clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => {
       Animated.timing(toastAnim, { toValue: 0, duration: 200, useNativeDriver: true }).start()
-    }, 1500)
+    }, ms)
   }
 
   const handleTopServicePress = (service: ServiceConfig) => {
@@ -417,6 +424,28 @@ export default function FileScreen() {
     cancelSelection()
   }
 
+  // 记住的目标目录按「后端 + 服务器 + fbq 存储源」分别存，换后端/换存储源不会串台
+  const opsKey = fileBackend === 'fbq'
+    ? `fbq:${fbqServer?.id ?? ''}:${fbqSource}`
+    : fileBackend === 'webdav'
+      ? `webdav:${webdavServer?.id ?? ''}`
+      : `fb:${selectedServer?.id ?? ''}`
+
+  // 原生 Alert 只有回调；包成 Promise 才能按「确认 → 撞名预检 → 发送」的顺序写下去。
+  // cancelable:false 是必须的：Android 上用返回键/点外面关掉 Alert 不会触发按钮回调，
+  // 不 resolve 的话 submitPicker 就卡在那里，actionLoading 一直 true（选择器按钮再也不能点）。
+  const confirmThen = (title: string, message: string, confirmText: string) => new Promise<boolean>((resolve) => {
+    Alert.alert(
+      title,
+      message,
+      [
+        { text: '取消', style: 'cancel', onPress: () => resolve(false) },
+        { text: confirmText, onPress: () => resolve(true) },
+      ],
+      { cancelable: false },
+    )
+  })
+
   const submitPicker = async (dstPath: string) => {
     if (!selectedServer || !token || actionLoading) return
     const targets = selectedItems()
@@ -439,12 +468,30 @@ export default function FileScreen() {
     )))
     const finish = async (results: { ok: boolean; error?: string; conflict?: boolean }[]) => {
       const failed = results.find((r) => !r.ok)
-      // 失败也刷新目录：服务端可能其实已经做完了（双击发了两次 / 网络断开），
-      // 不刷新的话「实际移动了、列表还是旧的」
-      await loadDir(currentPath)
-      if (!failed) { cancelSelection(); return }
-      if (failed.conflict) { promptConflict(failed.error); return }
-      Alert.alert(failTitle, failed.error ?? '未知错误')
+      if (failed) {
+        // 失败也刷新目录：服务端可能其实已经做完了（双击发了两次 / 网络断开），
+        // 不刷新的话「实际移动了、列表还是旧的」
+        await loadDir(currentPath)
+        if (failed.conflict) { promptConflict(failed.error); return }
+        Alert.alert(failTitle, failed.error ?? '未知错误')
+        return
+      }
+      // 成功才记住目标目录（给「选择器从上次目标开始」用）
+      setFileLastDst(opsKey, normalizedDst)
+      cancelSelection()
+      const desc = `${pickerMode === 'copy' ? '已复制' : '已移动'} ${targets.length} 项 → ${normalizedDst}`
+      // 跳转=每次询问：这个对话框就是完成提示，不再叠 toast（两个开关会打架）
+      if (pickerMode === 'move' && fileOps.afterMoveJump === 'ask') {
+        await loadDir(currentPath)
+        Alert.alert('已移动', normalizedDst, [
+          { text: '留在这里', style: 'cancel' },
+          { text: '去看看', onPress: () => void loadDir(normalizedDst) },
+        ])
+        return
+      }
+      if (fileOps.showSuccess) showToast(desc, 2600)
+      // 只有移动才跳目标目录：复制跳过去就看不到原目录了，复制的反馈留在 toast 里
+      await loadDir(pickerMode === 'move' && fileOps.afterMoveJump === 'always' ? normalizedDst : currentPath)
     }
     // 重名冲突照网页端问用户：自动重命名 = 服务端 addVersionSuffix（名字(1)）；
     // 覆盖 = 先删掉旧目标再发（服务端 os.Rename 不认 overwrite，目录同名照样 file exists）
@@ -464,6 +511,17 @@ export default function FileScreen() {
       setActionLoading(false)
       await finish(results)
     }
+    // 二次确认（默认关）：顺手把**完整目标路径**显示出来 —— 用户「移完不知道去哪儿了」
+    // 最直接的原因就是界面上没有任何地方写着目标在哪。
+    // 取消时选择器保持打开，方便改目标目录。
+    if (fileOps.confirmOps) {
+      const ok = await confirmThen(
+        pickerMode === 'copy' ? '确认复制' : '确认移动',
+        `${targets.length} 项 → ${normalizedDst}`,
+        pickerMode === 'copy' ? '复制' : '移动',
+      )
+      if (!ok) { setActionLoading(false); return }
+    }
     // 预检重名（网页端 checkConflict 同语义：发送前拿目标目录的现有名单比对）。
     // 必须预检：文件 → 已存在文件时服务端 os.Rename 直接覆盖（200），
     // 不先问的话就是「一声不吭把旧文件盖掉」。
@@ -471,8 +529,13 @@ export default function FileScreen() {
     const existing = new Set(((listing.ok ? listing.files : undefined) ?? []).map((f) => f.name))
     const clash = targets.filter((target) => existing.has(target.name))
     if (clash.length) {
-      setActionLoading(false)
-      promptConflict(clash.map((t) => t.name).join('、'))
+      if (fileOps.conflictMode === 'ask') {
+        setActionLoading(false)
+        promptConflict(clash.map((t) => t.name).join('、'))
+        return
+      }
+      // 默认动作设成自动重命名/覆盖时直接执行，并且保持 actionLoading（防再点一次）
+      void applyChoice(fileOps.conflictMode === 'rename' ? { rename: true } : { overwrite: true }, fileOps.conflictMode === 'overwrite')
       return
     }
     const results = await run(targets)
@@ -566,16 +629,22 @@ export default function FileScreen() {
         const newDst = target
           ? `/${(() => { const parent = target.path.split('/').filter(Boolean).slice(0, -1).join('/'); return parent ? `${parent}/` : '' })()}${editText.trim()}`
           : ''
+        // 撞名的两条自动走法：自动重命名 = 服务端 addVersionSuffix；覆盖 = 先删旧目标再发
+        // （服务端 os.Rename 不认 overwrite，同名目录照样 file exists）
+        const applyRename = (mode: 'rename' | 'overwrite') => void (async () => {
+          if (!target) return
+          setActionLoading(true)
+          if (mode === 'overwrite' && fileBackend === 'fbq' && fbqServer) await fbq.deleteResource(fbqServer, newDst)
+          const r = await fmRename(selectedServer, token, target.path, newDst, fileBackend, webdavServer, fbqServer, mode === 'rename' ? { rename: true } : { overwrite: true })
+          setActionLoading(false)
+          if (!r.ok) { Alert.alert('操作失败', r.error ?? '未知错误'); await loadDir(currentPath); return }
+          setEditMode(null); cancelSelection(); await loadDir(currentPath)
+        })()
+        // 默认动作设成自动重命名/覆盖就不再问（批量整理时不被打断）；默认 ask = 原行为
+        if (fileOps.conflictMode !== 'ask') { applyRename(fileOps.conflictMode); return }
         Alert.alert('目标已有同名项', result.error ?? '', [
-          { text: '自动重命名', onPress: () => void (target && fmRename(selectedServer, token, target.path, newDst, fileBackend, webdavServer, fbqServer, { rename: true })).then((r) => { if (!r.ok) Alert.alert('操作失败', r.error ?? '未知错误'); void loadDir(currentPath) }) },
-          { text: '覆盖', onPress: () => void (async () => {
-              if (target && fileBackend === 'fbq' && fbqServer) await fbq.deleteResource(fbqServer, newDst)
-              if (target) {
-                const r = await fmRename(selectedServer, token, target.path, newDst, fileBackend, webdavServer, fbqServer, { overwrite: true })
-                if (!r.ok) Alert.alert('操作失败', r.error ?? '未知错误')
-              }
-              await loadDir(currentPath)
-            })() },
+          { text: '自动重命名', onPress: () => applyRename('rename') },
+          { text: '覆盖', onPress: () => applyRename('overwrite') },
           { text: '取消', style: 'cancel' },
         ])
         return
@@ -819,6 +888,10 @@ export default function FileScreen() {
         <TouchableOpacity style={styles.headerButton} onPress={() => selectedServer && loadDir('/')}>
           <Icon name="home" size={22} color={t.primary} />
         </TouchableOpacity>
+        {/* 本页选项（写操作的行为开关），紧挨着 home：整理文件时最常改的就是这些 */}
+        <TouchableOpacity style={styles.headerButton} onPress={() => setOpsSheetOpen(true)}>
+          <Icon name="settings" size={22} color={t.primary} />
+        </TouchableOpacity>
         <View style={styles.headerTitle}>
           <Text style={[styles.headerTitleText, { color: t.text }]} numberOfLines={1}>{isSearchResults ? '搜索结果' : (currentPath === '/' ? '文件管理' : '文件')}</Text>
         </View>
@@ -1021,7 +1094,7 @@ export default function FileScreen() {
       <FolderPickerModal
         visible={pickerOpen && !!selectedServer && !!token}
         title={pickerMode === 'copy' ? '复制到' : '移动到'}
-        initialPath="/"
+        initialPath={fileOps.lastDstStart ? (fileOps.lastDst[opsKey] ?? '/') : '/'}
         excludePathPrefix={pickerExclude}
         sort={fileSort}
         listFolders={async (path: string) => {
@@ -1220,6 +1293,62 @@ export default function FileScreen() {
         </View>
       </Modal>
 
+      {/* 本页选项：写操作（移动/复制/重命名）的行为开关 */}
+      <Modal visible={opsSheetOpen} transparent animationType="slide" onRequestClose={() => setOpsSheetOpen(false)}>
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity style={styles.modalBackdrop} onPress={() => setOpsSheetOpen(false)} activeOpacity={1} />
+          <View style={[styles.sortSheet, { backgroundColor: t.card, paddingBottom: insets.bottom + 16, maxHeight: sheetMaxHeight }]}>
+            <ScrollView bounces={false} style={{ flexGrow: 0 }}>
+              <View style={styles.opsHead}>
+                <Text style={[styles.opsTitle, { color: t.text }]}>本页选项</Text>
+                <TouchableOpacity
+                  style={styles.opsReset}
+                  onPress={() => setFileOps({
+                    confirmOps: DEFAULT_FILE_OPS_PREFS.confirmOps,
+                    afterMoveJump: DEFAULT_FILE_OPS_PREFS.afterMoveJump,
+                    showSuccess: DEFAULT_FILE_OPS_PREFS.showSuccess,
+                    lastDstStart: DEFAULT_FILE_OPS_PREFS.lastDstStart,
+                    conflictMode: DEFAULT_FILE_OPS_PREFS.conflictMode,
+                  })}
+                >
+                  <Text style={[styles.opsResetText, { color: t.textMuted }]}>恢复默认</Text>
+                </TouchableOpacity>
+              </View>
+              <OptionToggleRow
+                title="移动和复制前先确认"
+                value={fileOps.confirmOps}
+                onValueChange={(v) => setFileOps({ confirmOps: v })}
+              />
+              <OptionChoiceRow
+                title="移动后跳到目标目录"
+                options={[{ label: '每次询问', value: 'ask' }, { label: '总是', value: 'always' }, { label: '不跳', value: 'never' }]}
+                current={fileOps.afterMoveJump}
+                onPick={(v) => setFileOps({ afterMoveJump: v as MoveJumpMode })}
+              />
+              <OptionToggleRow
+                title="完成后显示提示"
+                value={fileOps.showSuccess}
+                onValueChange={(v) => setFileOps({ showSuccess: v })}
+              />
+              <OptionToggleRow
+                title="选择器从上次目标开始"
+                value={fileOps.lastDstStart}
+                onValueChange={(v) => setFileOps({ lastDstStart: v })}
+              />
+              <OptionChoiceRow
+                title="目标已有同名项时"
+                options={[{ label: '询问', value: 'ask' }, { label: '自动重命名', value: 'rename' }, { label: '覆盖', value: 'overwrite' }]}
+                current={fileOps.conflictMode}
+                onPick={(v) => setFileOps({ conflictMode: v as ConflictMode })}
+              />
+              <TouchableOpacity style={styles.sortCancel} onPress={() => setOpsSheetOpen(false)}>
+                <Text style={[styles.actionText, { color: t.primary }]}>关闭</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       <Modal visible={downloadManageOpen} animationType="slide" onRequestClose={() => setDownloadManageOpen(false)}>
         <View style={[styles.container, { backgroundColor: t.bg, paddingTop: insets.top, paddingBottom: insets.bottom }]}>
           <View style={[styles.modalHeader, { backgroundColor: t.headerBg, borderBottomColor: t.border }]}>
@@ -1381,7 +1510,7 @@ export default function FileScreen() {
 
       <Animated.View pointerEvents="none" style={[styles.toast, { bottom: 56 + insets.bottom, opacity: toastAnim, transform: [{ translateY: toastAnim.interpolate({ inputRange: [0, 1], outputRange: [40, 0] }) }] }]}>
         <View style={[styles.toastInner, { backgroundColor: '#000' }]}>
-          <Text style={styles.toastText}>{toastMsg}</Text>
+          <Text style={styles.toastText} numberOfLines={2} ellipsizeMode="middle">{toastMsg}</Text>
         </View>
       </Animated.View>
     </View>
@@ -1523,11 +1652,57 @@ function ActiveServiceView({ service, onClose }: ActiveServiceViewProps) {
   )
 }
 
+/** 「本页选项」的两种行控件：布尔项用 Switch（与设置页、服务页开关同款），
+ *  三态项用等宽分段（与预览弹窗的「服务端预览 / 用系统应用打开」同款）。
+ *  一行一件事、不放解释文字；独立小组件以免在 FileScreen 渲染函数里反复重建。 */
+function OptionToggleRow({ title, value, onValueChange }: {
+  title: string
+  value: boolean
+  onValueChange: (v: boolean) => void
+}) {
+  const t = useTheme()
+  return (
+    <View style={styles.opsRowToggle}>
+      <Text style={[styles.opsLabel, { color: t.text }]}>{title}</Text>
+      <Switch value={value} onValueChange={onValueChange} trackColor={{ false: t.border, true: t.primary }} thumbColor="#fff" />
+    </View>
+  )
+}
+
+function OptionChoiceRow({ title, options, current, onPick }: {
+  title: string
+  options: { label: string; value: string }[]
+  current: string
+  onPick: (value: string) => void
+}) {
+  const t = useTheme()
+  return (
+    <View style={styles.opsRowChoice}>
+      <Text style={[styles.opsLabel, { color: t.text }]}>{title}</Text>
+      {/* 分段用「浅色轨道 + 选中填主题色」，不用一圈 1px 描边 —— 描边在多行里显得很硬 */}
+      <View style={[styles.opsSeg, { backgroundColor: t.inputBg }]}>
+        {options.map((o) => {
+          const on = o.value === current
+          return (
+            <TouchableOpacity
+              key={o.value}
+              onPress={() => onPick(o.value)}
+              style={[styles.opsSegItem, on ? { backgroundColor: t.primary } : null]}
+            >
+              <Text style={[styles.opsSegText, { color: on ? '#fff' : t.textSecondary }]}>{o.label}</Text>
+            </TouchableOpacity>
+          )
+        })}
+      </View>
+    </View>
+  )
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1 }, withServiceBar: { paddingTop: 96 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   emptyIcon: { fontSize: 40, marginBottom: 12 }, emptyTitle: { fontSize: 16, fontWeight: '600' }, emptySub: { fontSize: 13, textAlign: 'center', marginTop: 4 },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerRight: { flexDirection: 'row', marginLeft: 'auto' }, collapseHandleWrap: { position: 'absolute', left: 0, right: 0, top: 0, height: 20, alignItems: 'center', zIndex: 1 }, collapseHandle: { width: 44, height: 20, alignItems: 'center', justifyContent: 'center' }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 84 }, headerTitleText: { fontSize: 17, fontWeight: '700' },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth }, headerRight: { flexDirection: 'row', marginLeft: 'auto' }, collapseHandleWrap: { position: 'absolute', left: 0, right: 0, top: 0, height: 20, alignItems: 'center', zIndex: 1 }, collapseHandle: { width: 44, height: 20, alignItems: 'center', justifyContent: 'center' }, headerButton: { minWidth: 40, minHeight: 44, justifyContent: 'center', alignItems: 'center', flexShrink: 0 }, headerTitle: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 126 }, headerTitleText: { fontSize: 17, fontWeight: '700' },
   searchBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, gap: 4 }, searchInput: { flex: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1 }, searchAction: { minWidth: 56, paddingHorizontal: 6, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' }, searchActionText: { fontSize: 14, fontWeight: '600' },
   pathRow: { paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth }, pathLabel: { fontSize: 12 },
   // fbq 多存储源切换器
@@ -1549,9 +1724,13 @@ const styles = StyleSheet.create({
   modalOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' }, modalBackdrop: { ...StyleSheet.absoluteFill },
   actionSheet: { borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 32, gap: 4 }, editSheet: { borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 32 },
   sortSheet: { borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 24 }, sortSheetTitle: { fontSize: 15, fontWeight: '700', marginBottom: 6 }, sortOption: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth }, sortOptionText: { fontSize: 16, fontWeight: '500' }, sortOptionMark: { fontSize: 18, marginLeft: 12 }, sortOptionMarkSpacer: { width: 18, marginLeft: 12 }, sortCancel: { alignItems: 'center', paddingTop: 14 },
+  opsHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2, marginBottom: 2 }, opsTitle: { fontSize: 17, fontWeight: '700', letterSpacing: 0.4 }, opsReset: { paddingHorizontal: 8, paddingVertical: 8 }, opsResetText: { fontSize: 13, letterSpacing: 0.2 },
+  // 行与行之间不画横线（用户觉得突兀），改用固定间距拉开节奏
+  opsRowToggle: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: 13, paddingBottom: 13 }, opsRowChoice: { paddingTop: 13, paddingBottom: 15 }, opsLabel: { fontSize: 16, lineHeight: 22, letterSpacing: 0.2, flex: 1 },
+  opsSeg: { flexDirection: 'row', gap: 4, marginTop: 10, padding: 4, borderRadius: 12 }, opsSegItem: { flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 9 }, opsSegText: { fontSize: 14, fontWeight: '600', letterSpacing: 0.3 },
   actionTitle: { fontSize: 17, fontWeight: '700', marginBottom: 8 }, actionButton: { minHeight: 56, justifyContent: 'center', alignItems: 'center', borderRadius: 10, paddingHorizontal: 12 }, actionText: { fontSize: 16, fontWeight: '600' },
   editInput: { borderWidth: 1, borderRadius: 12, padding: 14, fontSize: 16, minHeight: 52 }, editActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 28, paddingTop: 18 },
-  toast: { position: 'absolute', left: 0, right: 0, alignItems: 'center' }, toastInner: { paddingHorizontal: 22, paddingVertical: 12, borderRadius: 24 }, toastText: { color: '#fff', fontSize: 15, fontWeight: '600' },
+  toast: { position: 'absolute', left: 0, right: 0, alignItems: 'center' }, toastInner: { paddingHorizontal: 22, paddingVertical: 12, borderRadius: 24, maxWidth: '88%' }, toastText: { color: '#fff', fontSize: 15, fontWeight: '600' },
 
   shareCreateBody: { padding: 20, gap: 16 },
   sharePath: { fontSize: 15, fontWeight: '600' },
