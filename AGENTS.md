@@ -151,6 +151,19 @@ VM mutations (`vm { start/stop/reboot/pause/resume/forceStop/reset }`) schema �
 - 切换按钮是 **header 顶部居中的小把手**（`collapseHandle`：absolute top:0 + left:'50%'，44×20 上圆角，背景同 headerBg，压在标题文字顶部；上箭头=收起、下箭头=展开），语义同底部抽屉的拖拽条。不放 header 右侧 —— 那边已有 5-6 个图标按钮，窄屏挤。收起后 header 成为最顶上一条，↓ 把手是重新展开的唯一入口
 - 状态走 appStore `fileTopBarCollapsed` + `setFileTopBarCollapsed`（AsyncStorage 持久化，默认展开）—— 与 `fileSort` 同一套 persist 模式（PersistPayload / init / importConfig / exportConfig 四处都要带上）
 
+## 文件页「本页选项」（写操作行为开关）
+
+- 入口是 header **左起第三个按钮**（返回 / home / **settings 图标**）→ 打开底部面板（复用 `sortSheet` / `modalOverlay` / `modalBackdrop` 那套样式）。Android 返回键靠 Modal 的 `onRequestClose`，不进 BackHandler 链（与排序面板一致）
+- **面板里不写解释文字**（用户明确要求）：一行一件事，只有标题 + 控件。「恢复默认」放在标题右侧，不用底部说明行。控件按 App 已有约定：布尔项 = RN `Switch`（`trackColor={{ false: t.border, true: t.primary }}`、`thumbColor="#fff"`，同设置页 / ServiceHeader）；三态项 = 等宽分段（`opsSegItem: flex:1`，选中填 `t.primary`，同预览弹窗的「服务端预览 / 用系统应用打开」）。两者是文件内的 `OptionToggleRow` / `OptionChoiceRow` 小组件，别写进 FileScreen 的渲染函数里
+- 状态：appStore `fileOpsPrefs`（`FileOpsPrefs`）+ `setFileOpsPrefs`（**局部合并**，只接收偏好项）+ `setFileLastDst(key,path)`（单独维护 `lastDst`）。默认 `DEFAULT_FILE_OPS_PREFS` = **这套开关上线前的行为**（全不确认/不跳转/不提示），所以升级用户不会突然多弹框。读老配置走 `normalizeFileOpsPrefs` 补默认，别直接展开 `cfg.fileOpsPrefs`
+- 面板「恢复默认」只写回五个偏好，**不清 `lastDst`**（那是数据不是偏好）
+- 三项流程全在 `FileScreen.submitPicker` / `finish()` 里，是纯前端控制 → fbq / filebrowser / webdav 三家一起生效，别按后端各写一套
+- 顺序固定：**确认目标 → 撞名预检 → 发送**。确认用 `confirmThen()`（把原生 Alert 包成 Promise 才能这样写）；取消时**选择器保持打开**，方便改目标
+- `afterMoveJump` 只有 `'ask'` 用 Alert（带「去看看」），`'always'`/`'never'` 才用 `showToast()`（FileScreen 本来就有 toast 基建）—— **ask 模式那个框本身就是完成提示，不再叠 toast**，否则两个开关会打架
+- **只有移动跳转**，复制不跳（复制跳过去就看不到原目录了）
+- `conflictMode` 非 `ask` 时直接执行、**并保持 `actionLoading`**（防用户再点一次，见上面 fbq 双击那次的教训）。`lastDst` 只在成功后记；key = `后端:服务器id:fbq存储源`（换后端/换源不串台），选择器的 `initialPath` 用它
+- header 加了第三个左按钮后，`headerTitle.paddingHorizontal` 从 84 提到 **126**（左 3 + 右 3 = 240px，窄屏不压字）
+
 ## JS splash flow
 
 - **无 JS splash**：`App.tsx` mount 时直接渲染 `<TabNavigator />`，启动瞬间 RN 接管原生窗口
