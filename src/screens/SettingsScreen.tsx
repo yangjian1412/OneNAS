@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { View, Text, TextInput, TouchableOpacity, Alert, Modal, StyleSheet, Switch, Animated, BackHandler, ScrollView, KeyboardAvoidingView } from 'react-native'
+import { View, Text, TextInput, TouchableOpacity, Alert, Modal, StyleSheet, Switch, Animated, BackHandler, ScrollView, KeyboardAvoidingView, Image, Linking } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useIsFocused } from '@react-navigation/native'
 import { NestableScrollContainer, NestableDraggableFlatList, RenderItemParams } from 'react-native-draggable-flatlist'
@@ -13,6 +13,7 @@ import ConfigModal from '@/components/ConfigModal'
 import FullScreenModal from '@/components/FullScreenModal'
 import Icon from '@/components/Icon'
 import { SERVICE_VERSIONS } from '@/lib/versionInfo'
+import { AppIconVariant, appIconAvailable, getIconVariant, setIconVariant } from '@/lib/appIcon'
 import * as Clipboard from 'expo-clipboard'
 import * as Sharing from 'expo-sharing'
 import * as DocumentPicker from 'expo-document-picker'
@@ -21,6 +22,32 @@ import Constants from 'expo-constants'
 const SERVICE_TYPES: ServiceType[] = ['jellyfin', 'emby', 'navidrome', 'audiobookshelf', 'immich', 'aria2', 'qbittorrent', 'openlist', 'talebook', 'komga']
 
 const APP_VERSION = Constants.expoConfig?.version ?? '1.0.0'
+
+const GITHUB_URL = 'https://github.com/yangjian1412/OneNAS'
+
+// 桌面图标选项。预览图由 scripts/gen-app-icons.mjs 从 assets/icons/ 源图生成；
+// id 与 AndroidManifest 的 activity-alias / AppIconModule 一一对应
+const APP_ICON_OPTIONS: { id: AppIconVariant; name: string; preview: any }[] = [
+  { id: 'default', name: '默认图标', preview: require('../../assets/icons/preview-default.png') },
+  { id: 'alt2', name: '云朵同步', preview: require('../../assets/icons/preview-alt2.png') },
+  { id: 'alt3', name: '无限链路', preview: require('../../assets/icons/preview-alt3.png') },
+  { id: 'alt4', name: '渐变机架', preview: require('../../assets/icons/preview-alt4.png') },
+]
+
+/** 从 tag（如 v1.0.9(with-x)）或版本号里取 x.y.z 三段数字 */
+function versionNumbers(v: string): number[] {
+  const m = v.match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0]
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = versionNumbers(a)
+  const pb = versionNumbers(b)
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i]
+  }
+  return 0
+}
 
 interface ServiceRow {
   key: string
@@ -86,6 +113,8 @@ export default function SettingsScreen() {
   const [importOpen, setImportOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
   const [expandedSvc, setExpandedSvc] = useState<string | null>(null)
+  const [iconVariant, setIconVariantState] = useState<AppIconVariant>('default')
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const insets = useSafeAreaInsets()
   const { sheetMaxHeight, contentMaxWidth } = useLayout()
   const lastBackPressRef = useRef(0)
@@ -167,6 +196,55 @@ export default function SettingsScreen() {
     })
     return () => sub.remove()
   }, [])
+
+  // 图标真值在 PackageManager（哪个 launcher alias 被启用），每次进设置页重新读一次
+  useEffect(() => {
+    if (!appIconAvailable()) return
+    void getIconVariant().then(setIconVariantState)
+  }, [])
+
+  const handlePickIcon = async (id: AppIconVariant) => {
+    if (id === iconVariant) return
+    try {
+      await setIconVariant(id)
+      setIconVariantState(id)
+    } catch (error: any) {
+      Alert.alert('切换图标失败', error?.message ?? '未知错误')
+    }
+  }
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 8000)
+      let res: Response
+      try {
+        res = await fetch('https://api.github.com/repos/yangjian1412/OneNAS/releases/latest', {
+          signal: controller.signal,
+          headers: { Accept: 'application/vnd.github+json' },
+        })
+      } finally {
+        clearTimeout(timer)
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      const tagName: string = data.tag_name || ''
+      if (compareVersions(tagName, APP_VERSION) > 0) {
+        Alert.alert(`发现新版本 ${data.name || tagName}`, `当前 v${APP_VERSION}，最新版本 ${tagName}`, [
+          { text: '稍后' },
+          { text: '去下载', onPress: () => { void Linking.openURL(data.html_url || GITHUB_URL) } },
+        ])
+      } else {
+        Alert.alert('已是最新版本', `当前 v${APP_VERSION} 就是最新版本`)
+      }
+    } catch {
+      Alert.alert('检查更新失败', '连不上 GitHub（api.github.com），请检查网络后重试')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   const rows: ServiceRow[] = SERVICE_TYPES
     .map((type) => ({
@@ -437,6 +515,32 @@ export default function SettingsScreen() {
         </View>
       </View>
 
+      {appIconAvailable() && (
+        <>
+          <Text style={[styles.sectionLabel, { color: t.text }]}>应用图标</Text>
+          <View style={[styles.card, { backgroundColor: t.card }]}>
+            <View style={styles.iconGrid}>
+              {APP_ICON_OPTIONS.map((opt) => {
+                const selected = iconVariant === opt.id
+                return (
+                  <TouchableOpacity key={opt.id} style={styles.iconItem} onPress={() => void handlePickIcon(opt.id)} activeOpacity={0.8}>
+                    <View style={[styles.iconFrame, { borderColor: selected ? t.primary : t.border, backgroundColor: t.inputBg }]}>
+                      <Image source={opt.preview} style={styles.iconImage} />
+                      {selected && (
+                        <View style={[styles.iconCheck, { backgroundColor: t.primary }]}>
+                          <Text style={styles.iconCheckText}>✓</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={[styles.iconLabel, { color: selected ? t.primary : t.textMuted }]}>{opt.name}</Text>
+                  </TouchableOpacity>
+                )
+              })}
+            </View>
+          </View>
+        </>
+      )}
+
       <Text style={[styles.sectionLabel, { color: t.text }]}>导入/导出</Text>
       <View style={[styles.card, { backgroundColor: t.card }]}>
         <View style={styles.importExportRow}>
@@ -588,6 +692,17 @@ export default function SettingsScreen() {
       <FullScreenModal visible={aboutOpen} onClose={() => { setAboutOpen(false); setExpandedSvc(null) }} title="版本与更新" t={t}>
         <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
           <Text style={{ color: t.textMuted, fontSize: 12, marginBottom: 12 }}>One NAS v{APP_VERSION}</Text>
+          <View style={{ flexDirection: 'row', gap: 10, marginBottom: 16 }}>
+            <TouchableOpacity
+              style={[styles.ioButton, { backgroundColor: t.inputBg, borderWidth: 1, borderColor: t.border }]}
+              onPress={() => { void Linking.openURL(GITHUB_URL) }}
+            >
+              <Text style={{ color: t.text, fontSize: 15, fontWeight: '700' }}>GitHub 主页</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.ioButton, { backgroundColor: t.primary }]} onPress={() => void handleCheckUpdate()} disabled={checkingUpdate}>
+              <Text style={styles.ioButtonText}>{checkingUpdate ? '检查中…' : '检查更新'}</Text>
+            </TouchableOpacity>
+          </View>
           {SERVICE_VERSIONS.map((svc) => {
             const open = expandedSvc === svc.key
             return (
@@ -1061,6 +1176,13 @@ const styles = StyleSheet.create({
   importExportRow: { flexDirection: 'row', gap: 12 },
   ioButton: { flex: 1, borderRadius: 10, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', minHeight: 48 },
   ioButtonText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  iconGrid: { flexDirection: 'row', justifyContent: 'space-around', paddingVertical: 16, paddingHorizontal: 6 },
+  iconItem: { alignItems: 'center', width: '23%' },
+  iconFrame: { width: 64, height: 64, borderRadius: 16, borderWidth: 2, overflow: 'hidden' },
+  iconImage: { width: 60, height: 60 },
+  iconCheck: { position: 'absolute', right: 3, top: 3, width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  iconCheckText: { color: '#fff', fontSize: 11, fontWeight: '800', lineHeight: 16 },
+  iconLabel: { fontSize: 12, marginTop: 7 },
   pickerOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' },
   modalBackdrop: { ...StyleSheet.absoluteFill },
   picker: { borderTopLeftRadius: 22, borderTopRightRadius: 22, padding: 16, paddingBottom: 28, width: '100%', maxHeight: '100%' },

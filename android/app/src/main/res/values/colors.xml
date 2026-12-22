@@ -2,5 +2,9 @@
   <color name="window_background">#FFFFFF</color>
   <color name="splashscreen_background">#ffffff</color>
   <color name="ic_launcher_background">#ffffff</color>
+  <!-- 可选图标（alt2/3/4）的 adaptive background：取自各自整幅图的四角色，安全区外看不出接缝 -->
+  <color name="ic_launcher_alt2_background">#fae6db</color>
+  <color name="ic_launcher_alt3_background">#15161b</color>
+  <color name="ic_launcher_alt4_background">#1f223a</color>
   <color name="colorPrimary">#023c69</color>
 </resources>

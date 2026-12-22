@@ -29,6 +29,7 @@ class MainApplication : Application(), ReactApplication {
           add(NavidromeLyricsPackage())
           add(UpnpPackage())
           add(QbAuthPackage())
+          add(AppIconPackage())
         }
     )
   }
