@@ -80,7 +80,9 @@ Read the exact versioned docs at https://docs.expo.dev/versions/v57.0.0/ before 
 ## 检查更新 / GitHub 主页（关于弹窗内）
 
 - `SettingsScreen` 的「版本与更新」FullScreenModal 顶部两个按钮：GitHub 主页（`Linking.openURL(GITHUB_URL)`）、检查更新
-- 检查更新 = `GET https://api.github.com/repos/yangjian1412/OneNAS/releases/latest`（AbortController 8s 超时）。tag 形如 `v1.0.9(with-x)`，`versionNumbers()` 正则取 `x.y.z` 三段与 `APP_VERSION`（来自 `Constants.expoConfig.version`）比 → 有新版弹「去下载」打开 `html_url`
+- 检查更新 = `GET https://api.github.com/repos/yangjian1412/OneNAS/releases/latest`（AbortController 8s 超时）。tag 形如 `v1.0.9(with-x)`，`versionNumbers()` 正则取 `x.y.z` 三段与 `APP_VERSION`（来自 `Constants.expoConfig.version`）比 → 有新版弹「立即下载」
+- **App 内下载安装**（用户要求，不跳浏览器）：原生 `UpdateModule.kt`/`UpdatePackage.kt` —— HttpURLConnection 下到 `getExternalFilesDir("updates")`（应用专属目录，不进用户 Downloads、不需要存储权限；`.part` 下载完改名；GitHub 下载走 302 重定向，`instanceFollowRedirects=true`）。JS 1s 轮询 `queryUpdate` 显示进度条 + 取消；成功后 `installUpdate` 用 **FileProvider**（manifest 里 authority `${applicationId}.updatefileprovider`，路径 `res/xml/update_file_paths.xml` = external-files-path/updates）把 apk 以 content:// + GRANT_READ 拉起系统安装器。需要 `REQUEST_INSTALL_PACKAGES` 权限（加了之后 App 才会出现在系统「安装未知应用」列表，名字 = One NAS）
+- 开始新下载前 `cleanupOldApks()` 清旧包；下载定时器只在 SettingsScreen 活着时轮询，**下载本身在原生线程继续**，关掉弹窗完成后照常拉起安装器
 - 网络失败只报「连不上 GitHub」——国内手机访问 api.github.com 不稳定，这是已知限制
 
 ## Unraid GraphQL docker mutations (compatibility)

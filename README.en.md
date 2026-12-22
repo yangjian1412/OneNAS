@@ -128,6 +128,7 @@ Every service has its own screen, store and side drawer, all following the same 
 
 - Light / dark / follow system (native splash and adaptive icon follow the theme too)
 - Selectable launcher icons: the default icon plus three community-submitted ones, switchable in Settings
+- "About" page can check for updates: new versions download the APK right inside the app and open the system installer — no browser round-trip
 - Config **export / import** (AES encrypted, includes every service password) — one step to move to a new phone
 - Long-press and drag to reorder services; Tab2 and Tab3 can be any two services
 
