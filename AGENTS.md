@@ -68,6 +68,21 @@ Read the exact versioned docs at https://docs.expo.dev/versions/v57.0.0/ before 
   - `<monochrome android:drawable="@mipmap/ic_launcher_monochrome"/>` — white version for Android 13+ themed icons
 - `mipmap-{m,h,xh,xxh,xxxh}dpi/` — `.webp` files generated via `sharp` from `assets/cbi--nas-v2.svg`
 
+## 桌面图标切换（可选图标 alt2/3/4）
+
+- 机制 = **4 个 activity-alias**（`LauncherDefault/Alt2/Alt3/Alt4`，都带 MAIN/LAUNCHER、targetActivity=`.MainActivity`）。MainActivity 自己**没有** launcher filter —— 否则默认图标永远留在桌面去不掉。任何时刻必须恰好启用一个 alias（先启用目标再禁用其余，见 `AppIconModule.setIconVariant`）
+- 原生模块 `AppIconModule.kt`/`AppIconPackage.kt`（手动注册在 MainApplication）：`getIconVariant()` 读 `getComponentEnabledSetting`（DEFAULT=跟随 manifest 默认值），`setIconVariant(id)` 切启用状态。JS 包装 `src/lib/appIcon.ts`，**真值在 PackageManager，不在 JS/AsyncStorage**，设置页每次进页面读一次
+- 生成资源：`scripts/gen-app-icons.mjs`（sharp）。源图 `assets/icons/icon2.png icon3.jpg icon4.png` → 各密度 legacy webp（API 24-25）+ adaptive 前景（artwork 缩到画布 66% 居中，四周透明）+ `preview-*.png`（设置页选择器用）。**改源图后要重跑该脚本**
+- adaptive background 色 = 各源图四角采样色（`colors.xml` 的 `ic_launcher_altN_background`），这样安全区外看不出接缝。整幅方形图绝不能直接当 foreground（会被圆形遮罩裁掉边）
+- 设置页「应用图标」区块：`APP_ICON_OPTIONS`（SettingsScreen 模块级）4 个预览缩略图，选中描边+勾。`appIconAvailable()` 为 false 时整块隐藏
+- 换图标后桌面刷新由 launcher 决定（可能几秒）；系统设置里的应用图标仍是 manifest 的 application icon（默认），这是系统行为，接受
+
+## 检查更新 / GitHub 主页（关于弹窗内）
+
+- `SettingsScreen` 的「版本与更新」FullScreenModal 顶部两个按钮：GitHub 主页（`Linking.openURL(GITHUB_URL)`）、检查更新
+- 检查更新 = `GET https://api.github.com/repos/yangjian1412/OneNAS/releases/latest`（AbortController 8s 超时）。tag 形如 `v1.0.9(with-x)`，`versionNumbers()` 正则取 `x.y.z` 三段与 `APP_VERSION`（来自 `Constants.expoConfig.version`）比 → 有新版弹「去下载」打开 `html_url`
+- 网络失败只报「连不上 GitHub」——国内手机访问 api.github.com 不稳定，这是已知限制
+
 ## Unraid GraphQL docker mutations (compatibility)
 
 Unraid API 不同版本的 `DockerMutations` 字段集不同（**严禁**带 `Container` 后缀或 `wait` 参数调用，那是早期错误写法）：

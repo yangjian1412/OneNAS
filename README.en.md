@@ -30,6 +30,7 @@ Please try it out, and please add more service pages if you build them. All the 
 - [About version numbers](#about-version-numbers)
 - [Known limitations](#known-limitations)
 - [What's next](#whats-next)
+- [Contributors](#contributors)
 - [License](#license)
 
 ---
@@ -126,6 +127,7 @@ Every service has its own screen, store and side drawer, all following the same 
 ### Themes and configuration
 
 - Light / dark / follow system (native splash and adaptive icon follow the theme too)
+- Selectable launcher icons: the default icon plus three community-submitted ones, switchable in Settings
 - Config **export / import** (AES encrypted, includes every service password) — one step to move to a new phone
 - Long-press and drag to reorder services; Tab2 and Tab3 can be any two services
 
@@ -284,6 +286,16 @@ The full history is in [Releases](https://github.com/yangjian1412/OneNAS/release
 - Thumbnails in the file list (FBQ already exposes a preview endpoint)
 
 **Which one do you want most?** Open an issue, or send a PR — adding a service page follows a fixed pattern (see "Service page conventions" in [`AGENTS.md`](./AGENTS.md)).
+
+---
+
+## Contributors
+
+Thanks to everyone who contributed to this project:
+
+- [@shenslink-top](https://github.com/shenslink-top) — app icon artwork (the dark one, called "Infinity" in the app)
+
+More icon / screenshot / feature contributions are welcome — see [What's next](#whats-next) for how to take part.
 
 ---
 
