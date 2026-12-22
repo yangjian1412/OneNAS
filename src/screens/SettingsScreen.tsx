@@ -14,6 +14,7 @@ import FullScreenModal from '@/components/FullScreenModal'
 import Icon from '@/components/Icon'
 import { SERVICE_VERSIONS } from '@/lib/versionInfo'
 import { AppIconVariant, appIconAvailable, getIconVariant, setIconVariant } from '@/lib/appIcon'
+import { appUpdateAvailable, updateModule } from '@/lib/appUpdate'
 import * as Clipboard from 'expo-clipboard'
 import * as Sharing from 'expo-sharing'
 import * as DocumentPicker from 'expo-document-picker'
@@ -115,6 +116,9 @@ export default function SettingsScreen() {
   const [expandedSvc, setExpandedSvc] = useState<string | null>(null)
   const [iconVariant, setIconVariantState] = useState<AppIconVariant>('default')
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [update, setUpdate] = useState<{ phase: 'idle' | 'downloading' | 'installing'; pct: number; got: number; total: number }>({ phase: 'idle', pct: 0, got: 0, total: 0 })
+  const updateTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const updateIdRef = useRef<number | null>(null)
   const insets = useSafeAreaInsets()
   const { sheetMaxHeight, contentMaxWidth } = useLayout()
   const lastBackPressRef = useRef(0)
@@ -213,6 +217,68 @@ export default function SettingsScreen() {
     }
   }
 
+  const clearUpdateTimer = () => {
+    if (updateTimerRef.current) {
+      clearInterval(updateTimerRef.current)
+      updateTimerRef.current = null
+    }
+  }
+
+  // 卸载时只清轮询定时器：下载本身在原生线程里，关掉设置页也应继续，完成后照常拉起安装器
+  useEffect(() => () => { if (updateTimerRef.current) clearInterval(updateTimerRef.current) }, [])
+
+  const startUpdateDownload = async (url: string, tagName: string) => {
+    const m = updateModule()
+    if (!m) { Alert.alert('无法下载', '这台设备不支持 App 内下载'); return }
+    try {
+      m.cleanupOldApks()
+      const id = await m.downloadUpdateApk(url, `OneNAS-${tagName}.apk`)
+      updateIdRef.current = id
+      setUpdate({ phase: 'downloading', pct: 0, got: 0, total: 0 })
+      clearUpdateTimer()
+      updateTimerRef.current = setInterval(() => {
+        void (async () => {
+          try {
+            const st = await m.queryUpdate(id)
+            if (st.status === 'successful') {
+              clearUpdateTimer()
+              setUpdate((s) => ({ ...s, phase: 'installing', pct: 100 }))
+              try {
+                await m.installUpdate(id)
+              } catch (error: any) {
+                Alert.alert('打开安装器失败', error?.message ?? '未知错误')
+              }
+              setUpdate({ phase: 'idle', pct: 0, got: 0, total: 0 })
+            } else if (st.status === 'failed' || st.status === 'unknown') {
+              clearUpdateTimer()
+              setUpdate({ phase: 'idle', pct: 0, got: 0, total: 0 })
+              Alert.alert('下载失败', st.reason || '网络错误，请稍后重试')
+            } else {
+              const total = st.totalBytes > 0 ? st.totalBytes : 0
+              setUpdate({
+                phase: 'downloading',
+                pct: total > 0 ? Math.min(99, Math.round((st.bytesDownloaded / total) * 100)) : 0,
+                got: st.bytesDownloaded,
+                total,
+              })
+            }
+          } catch { /* 单次查询失败等下一轮 */ }
+        })()
+      }, 1000)
+    } catch (error: any) {
+      setUpdate({ phase: 'idle', pct: 0, got: 0, total: 0 })
+      Alert.alert('下载失败', error?.message ?? '未知错误')
+    }
+  }
+
+  const cancelUpdateDownload = () => {
+    const m = updateModule()
+    if (m && updateIdRef.current != null) m.cancelUpdate(updateIdRef.current)
+    updateIdRef.current = null
+    clearUpdateTimer()
+    setUpdate({ phase: 'idle', pct: 0, got: 0, total: 0 })
+  }
+
   const handleCheckUpdate = async () => {
     if (checkingUpdate) return
     setCheckingUpdate(true)
@@ -232,9 +298,17 @@ export default function SettingsScreen() {
       const data = await res.json()
       const tagName: string = data.tag_name || ''
       if (compareVersions(tagName, APP_VERSION) > 0) {
+        const assets: any[] = Array.isArray(data.assets) ? data.assets : []
+        const apk = assets.find((a) => typeof a?.name === 'string' && a.name.toLowerCase().endsWith('.apk'))
         Alert.alert(`发现新版本 ${data.name || tagName}`, `当前 v${APP_VERSION}，最新版本 ${tagName}`, [
           { text: '稍后' },
-          { text: '去下载', onPress: () => { void Linking.openURL(data.html_url || GITHUB_URL) } },
+          {
+            text: '立即下载',
+            onPress: () => {
+              if (apk?.browser_download_url) void startUpdateDownload(apk.browser_download_url, tagName)
+              else Alert.alert('没有可下载的 APK', '这个 release 没有附带 apk 文件，请到 GitHub 页面手动下载')
+            },
+          },
         ])
       } else {
         Alert.alert('已是最新版本', `当前 v${APP_VERSION} 就是最新版本`)
@@ -703,6 +777,25 @@ export default function SettingsScreen() {
               <Text style={styles.ioButtonText}>{checkingUpdate ? '检查中…' : '检查更新'}</Text>
             </TouchableOpacity>
           </View>
+          {(update.phase === 'downloading' || update.phase === 'installing') && (
+            <View style={{ marginTop: 2, marginBottom: 14 }}>
+              <View style={[styles.updateBarTrack, { backgroundColor: t.inputBg }]}>
+                <View style={[styles.updateBarFill, { backgroundColor: t.primary, width: `${Math.max(2, update.pct)}%` }]} />
+              </View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}>
+                <Text style={{ color: t.textMuted, fontSize: 12, flex: 1 }}>
+                  {update.phase === 'installing'
+                    ? '下载完成，正在打开安装器…'
+                    : `下载更新中${update.total > 0 ? ` ${update.pct}%` : ''}（${(update.got / 1048576).toFixed(1)}${update.total > 0 ? ` / ${(update.total / 1048576).toFixed(0)}` : ''} MB）`}
+                </Text>
+                {update.phase === 'downloading' && (
+                  <TouchableOpacity onPress={cancelUpdateDownload} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                    <Text style={{ color: t.primary, fontSize: 13, fontWeight: '600' }}>取消</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            </View>
+          )}
           {SERVICE_VERSIONS.map((svc) => {
             const open = expandedSvc === svc.key
             return (
@@ -1183,6 +1276,8 @@ const styles = StyleSheet.create({
   iconCheck: { position: 'absolute', right: 3, top: 3, width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
   iconCheckText: { color: '#fff', fontSize: 11, fontWeight: '800', lineHeight: 16 },
   iconLabel: { fontSize: 12, marginTop: 7 },
+  updateBarTrack: { height: 6, borderRadius: 3, overflow: 'hidden' },
+  updateBarFill: { height: 6, borderRadius: 3 },
   pickerOverlay: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' },
   modalBackdrop: { ...StyleSheet.absoluteFill },
   picker: { borderTopLeftRadius: 22, borderTopRightRadius: 22, padding: 16, paddingBottom: 28, width: '100%', maxHeight: '100%' },

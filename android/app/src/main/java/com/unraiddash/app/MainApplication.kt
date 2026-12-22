@@ -30,6 +30,7 @@ class MainApplication : Application(), ReactApplication {
           add(UpnpPackage())
           add(QbAuthPackage())
           add(AppIconPackage())
+          add(UpdatePackage())
         }
     )
   }
